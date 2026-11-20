@@ -34,7 +34,7 @@ let readyPromise = null;
 function post(m) { self.postMessage(m); }
 // Build stamp so bug-report debug logs prove WHICH worker script actually ran
 // (stale-worker diagnosis). Keep in sync with WORKER_BUILD in local-compute.js.
-const WORKER_BUILD = 'xp-unit-3';
+const WORKER_BUILD = 'worker-warm-1';
 
 // POST JSON with retry/backoff across transient server outages. Local
 // optimization compute is fully client-side, so a brief server blip (a deploy
@@ -141,15 +141,19 @@ _captured = {}
 
 def _run_local(req_json):
     # main() mutates module-level globals (SORTING_PRIORITY, etc.) and is not
-    # safe to re-enter, so purge + re-import the optimizer tree each run to
-    # match the server's fresh-process model.
+    # safe to re-enter, so re-import the optimizer entrypoints each run to
+    # match the server's fresh-process model. util.* stays loaded: re-importing
+    # it costs most of a second, and its only per-character state is the item
+    # stats caches, whose keys leave out the character, so those are cleared.
     for name in list(sys.modules):
-        if (name == "util" or name.startswith("util.")
-                or name.startswith("optimize_")
+        if (name.startswith("optimize_")
                 or name == "my_config"
                 or name == "ui.optimize_worker"):
             del sys.modules[name]
     import util.walkscape_constants  # noqa: F401
+    import util.stats_mixin as _stats_mixin
+    _stats_mixin._STATS_CACHE.clear()
+    _stats_mixin._IDENTITY_STATS_CACHE.clear()
     import optimize_activity_gearsets  # noqa: F401 (pre-import; main imports it lazily)
     import ui.optimize_worker as w
 
