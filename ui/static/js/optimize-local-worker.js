@@ -104,6 +104,9 @@ async function ensureReady() {
 import sys
 if "/opt/ws" not in sys.path:
     sys.path.insert(0, "/opt/ws")
+# Pyodide doesn't write bytecode by default; with it on, the optimizer
+# modules re-imported before each run load compiled code.
+sys.dont_write_bytecode = False
 import util.walkscape_constants  # noqa: F401
 
 # Recursively replace non-finite floats (inf/-inf/nan) with None so json.dumps
