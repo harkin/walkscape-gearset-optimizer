@@ -93,7 +93,7 @@ if (typeof window !== 'undefined' && window.$) {
 
 import store from './state.js';
 import api from './api.js';
-import { maybeResumeLocalGoalsReport } from './local-compute.js';
+import { maybeResumeLocalGoalsReport, isLocalComputeEnabled, prewarmLocalCompute } from './local-compute.js';
 import { initLocalSpeedBenchmark } from './local-speed-warning.js';
 import './components/continue-local-run-popup.js'; // listens for goalsReportResumePrompt
 import './crafting-tree-diff.js'; // dev tool: window.__ctOptimizeDiff() server-vs-local gate
@@ -1435,6 +1435,24 @@ function renderComponents(itemsData, skillsData) {
     console.log('All components rendered');
     window.__walkscapePerf?.measure('initializeApp_total', 'init_start');
     window.__walkscapePerf?.report();
+    _prewarmOptimizeWorkerWhenIdle();
+}
+
+// Boot the local optimize worker once the page is idle, so the first Optimize
+// click doesn't wait for Pyodide to start.
+function _prewarmOptimizeWorkerWhenIdle() {
+    const prewarm = () => {
+        if (isLocalComputeEnabled()) prewarmLocalCompute('optimize');
+    };
+    const whenIdle = (fn) => (window.requestIdleCallback
+        ? window.requestIdleCallback(fn, { timeout: 3000 })
+        : setTimeout(fn, 1500));
+    whenIdle(prewarm);
+    // The setting usually arrives after the first idle callback.
+    window.addEventListener('optimizationSettingsLoaded', () => whenIdle(prewarm));
+    window.addEventListener('runLocalOptimizationChanged', (e) => {
+        if (e.detail && e.detail.enabled) whenIdle(prewarm);
+    });
 }
 
 /**

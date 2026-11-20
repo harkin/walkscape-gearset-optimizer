@@ -21,7 +21,7 @@ import { SettingsPanel, Toggle } from './settings-panel.js';
 import { createStandardOptimizerChips } from './optimizer-chips.js';
 import { CORE_USAGE_INFO_ICON_HTML } from '../utils/local-cores-info.js';
 import { runLocalCompute } from '../local-compute.js';
-import { runTravelOptimizeLocal, isLocalComputeEnabled } from '../local-compute.js';
+import { runTravelOptimizeLocal, isLocalComputeEnabled, prewarmLocalCompute } from '../local-compute.js';
 import { maybeShowLocalSpeedWarning } from '../local-speed-warning.js';
 import { getInstantActionsPet, getAbilityStatsPet, SMELTING_RECIPE_NAMES } from '../utils/pet-utils.js';
 import { abilityExtraLines } from '../utils/ability-detail.js';
@@ -4353,7 +4353,8 @@ class OptimizeButton extends Component {
             // Add ability-stats pet flag if eligible and checked (e.g. Tiger hunting buff)
             requestData.pet_ability_stats = this._getAbilityStatsFlag();
 
-            // Call API
+            // Call API. Booting the local worker overlaps with the request.
+            if (isLocalComputeEnabled()) prewarmLocalCompute('optimize');
             const response = await $.ajax({
                 url: '/api/optimize-gearset',
                 method: 'POST',

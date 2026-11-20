@@ -983,13 +983,6 @@ self.onmessage = async (ev) => {
   const task = data.task || "optimize";
   try {
     await ensureReady();
-    if (task === "warmup") {
-      // Prewarm only: ensureReady() above booted Pyodide + loaded the bundle.
-      // Ack so the coordinator can serialize cold boots before FC fan-out and
-      // avoid the concurrent force-cache bundle-fetch abort.
-      post({ type: "result", id, result: { warm: true } });
-      return;
-    }
     if (task === "crafting-tree-calc") {
       const fn = pyodide.globals.get("_run_crafting_tree");
       const out = fn(JSON.stringify(data.payload || {}));
@@ -1199,6 +1192,20 @@ self.onmessage = async (ev) => {
       // called here. With multiple shards only the coordinator (main thread)
       // may finalize, exactly once, after EVERY shard has drained its POSTs.
       post({ type: "result", id, result: { done: doneInShard, ok, failed, shard_index: shardIndex, global_total: globalTotal, remaining: remaining, completed_idents: completedIdents } });
+      return;
+    }
+    if (task === "warmup") {
+      // ensureReady() above booted Pyodide and loaded the bundle, which is all
+      // the stats-report fan-out waits for. An optimize warmup also loads the
+      // optimizer's modules; util.* stays loaded across runs.
+      if (data.warmTask === "optimize") {
+        try {
+          pyodide.runPython("import ui.optimize_worker, optimize_activity_gearsets, optimize_craft_gearsets");
+        } catch (e) {
+          post({ type: "log", stream: "stderr", line: "[local-timing] warmup import failed: " + e });
+        }
+      }
+      post({ type: "result", id, result: { warm: true } });
       return;
     }
     // Default task: optimize.

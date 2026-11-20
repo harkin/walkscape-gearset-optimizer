@@ -70,6 +70,47 @@ function _getWorker(task) {
   return _workers[task];
 }
 
+// Forwards a pre-warmed worker's log lines until a request takes over.
+const _warmupListeners = {};
+
+function _forwardWorkerLog(tag, m) {
+  if (m.stream === "stderr") console.error(tag, m.line);
+  else console.log(tag, m.line);
+}
+
+function _dropWorker(task, worker) {
+  if (_warmupListeners[task]) {
+    worker.removeEventListener("message", _warmupListeners[task]);
+    delete _warmupListeners[task];
+  }
+  if (_workers[task] === worker) delete _workers[task];
+  try { worker.terminate(); } catch (_) {}
+}
+
+/**
+ * Start a task's worker booting Pyodide and loading its modules before the
+ * first request, so that request doesn't wait for the boot. Does nothing when
+ * the worker already exists.
+ */
+export function prewarmLocalCompute(task = "optimize") {
+  if (_workers[task]) return;
+  const worker = _getWorker(task);
+  const tag = LOG_TAG[task] || "[local]";
+  const onMessage = (ev) => {
+    const m = ev.data || {};
+    if (m.type === "log") _forwardWorkerLog(tag, m);
+    else if (m.type === "ready") console.log(tag, "Pyodide ready");
+    else if (m.id === "warmup") {
+      worker.removeEventListener("message", onMessage);
+      delete _warmupListeners[task];
+    }
+  };
+  _warmupListeners[task] = onMessage;
+  worker.addEventListener("message", onMessage);
+  worker.onerror = () => _dropWorker(task, worker);
+  worker.postMessage({ id: "warmup", task: "warmup", warmTask: task });
+}
+
 // Ref-counted beforeunload guard. While any local compute is in flight, warn
 // the user before they reload/close (a reload kills the worker and loses the
 // in-progress run). Ref-counted so concurrent runs don't disarm prematurely.
@@ -119,6 +160,10 @@ if (typeof window !== 'undefined') {
 export function runLocalCompute(task, payload, opts) {
   return new Promise((resolve, reject) => {
     const worker = _getWorker(task);
+    if (_warmupListeners[task]) {
+      worker.removeEventListener("message", _warmupListeners[task]);
+      delete _warmupListeners[task];
+    }
     const tag = LOG_TAG[task] || "[local]";
     const reqId = task + "_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
 
@@ -135,8 +180,7 @@ export function runLocalCompute(task, payload, opts) {
       const m = ev.data || {};
       if (m.type === "log") {
         // Route worker Python output to the page console (bug-report capture).
-        if (m.stream === "stderr") console.error(tag, m.line);
-        else console.log(tag, m.line);
+        _forwardWorkerLog(tag, m);
         return;
       }
       if (m.type === "ready") {
@@ -159,6 +203,7 @@ export function runLocalCompute(task, payload, opts) {
 
     worker.addEventListener("message", onMessage);
     worker.onerror = (e) => {
+      _dropWorker(task, worker);
       settle(reject, new Error("local compute worker crashed: " + (e.message || e.filename || "unknown")));
     };
 
