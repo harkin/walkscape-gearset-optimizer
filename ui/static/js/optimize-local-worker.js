@@ -125,12 +125,6 @@ def _finite_safe(o):
         return [_finite_safe(v) for v in o]
     return o
 `);
-    pyodide.runPython(DRIVER);
-    pyodide.runPython(CT_DRIVER);
-    pyodide.runPython(CT_OPT_DRIVER);
-    pyodide.runPython(SR_DRIVER);
-    pyodide.runPython(TRAVEL_DRIVER);
-    pyodide.runPython(FC_DRIVER);
     post({ type: "ready" });
   })();
   return readyPromise;
@@ -977,12 +971,40 @@ def _run_xp_unit(payload_json):
                                                "shapes": shapes}}))
 `;
 
+// Each task's driver runs on the task's first message, so a worker only
+// imports what its own task needs (CT_DRIVER alone imports ui.crafting_tree).
+const TASK_DRIVERS = {
+  "optimize": () => DRIVER,
+  "warmup": (data) => (data.warmTask === "optimize" ? DRIVER : null),
+  "crafting-tree-calc": () => CT_DRIVER,
+  "crafting-tree-optimize": () => CT_OPT_DRIVER,
+  "stats-report-plan": () => SR_DRIVER,
+  "stats-report": () => SR_DRIVER,
+  "travel-optimize": () => TRAVEL_DRIVER,
+  "fastest-craft": () => FC_DRIVER,
+  "fc-enum": () => FC_DRIVER,
+  "fc-base": () => FC_DRIVER,
+  "fc-quality": () => FC_DRIVER,
+  "xp-unit": () => FC_DRIVER,
+};
+const _driversRun = new Set();
+
+function ensureDriver(task, data) {
+  const pick = TASK_DRIVERS[task];
+  const source = pick ? pick(data) : null;
+  if (source && !_driversRun.has(source)) {
+    pyodide.runPython(source);
+    _driversRun.add(source);
+  }
+}
+
 self.onmessage = async (ev) => {
   const data = ev.data || {};
   const id = data.id;
   const task = data.task || "optimize";
   try {
     await ensureReady();
+    ensureDriver(task, data);
     if (task === "crafting-tree-calc") {
       const fn = pyodide.globals.get("_run_crafting_tree");
       const out = fn(JSON.stringify(data.payload || {}));
