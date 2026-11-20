@@ -66,6 +66,63 @@ async function postJsonWithRetry(url, bodyObj, { retries = 6, baseDelayMs = 1500
   throw lastErr || new Error("postJsonWithRetry: exhausted retries");
 }
 
+// Bytecode the worker compiles is kept in IndexedDB per Pyodide and bundle
+// version, so later page loads import the optimizer without compiling it.
+const PYC_ROOT = "/opt/ws";
+let pycCacheKey = null;
+let pycSavedCount = 0;
+
+function pycStore(mode, fn) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("walkscape-pyc", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("pyc");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("pyc", mode);
+      const req = fn(tx.objectStore("pyc"));
+      tx.oncomplete = () => { db.close(); resolve(req && req.result); };
+      tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  });
+}
+
+function listPycFiles(dir = PYC_ROOT, out = []) {
+  for (const name of pyodide.FS.readdir(dir)) {
+    if (name === "." || name === "..") continue;
+    const path = dir + "/" + name;
+    if (pyodide.FS.isDir(pyodide.FS.stat(path).mode)) listPycFiles(path, out);
+    else if (name.endsWith(".pyc")) out.push(path);
+  }
+  return out;
+}
+
+async function restorePycCache() {
+  if (!pycCacheKey) return;
+  try {
+    const entry = await pycStore("readonly", (store) => store.get("pyc"));
+    if (!entry || entry.key !== pycCacheKey) return;
+    for (const [path, bytes] of Object.entries(entry.files)) {
+      pyodide.FS.mkdirTree(path.slice(0, path.lastIndexOf("/")));
+      pyodide.FS.writeFile(path, bytes);
+    }
+    pycSavedCount = Object.keys(entry.files).length;
+  } catch (e) { /* no cache: modules compile as usual */ }
+}
+
+async function savePycCache() {
+  if (!pycCacheKey || !pyodide) return;
+  try {
+    const paths = listPycFiles();
+    if (paths.length <= pycSavedCount) return;
+    pycSavedCount = paths.length;
+    const entry = await pycStore("readonly", (store) => store.get("pyc"));
+    const files = entry && entry.key === pycCacheKey ? entry.files : {};
+    for (const path of paths) files[path] = pyodide.FS.readFile(path);
+    await pycStore("readwrite", (store) => store.put({ key: pycCacheKey, files }, "pyc"));
+  } catch (e) { /* best effort */ }
+}
+
 async function ensureReady() {
   if (readyPromise) return readyPromise;
   readyPromise = (async () => {
@@ -88,7 +145,10 @@ async function ensureReady() {
       const vr = await fetch("/api/pyodide/bundle-version", { cache: "no-cache" });
       if (vr.ok) {
         const { version } = await vr.json();
-        if (version) bundleUrl += "?v=" + encodeURIComponent(version);
+        if (version) {
+          bundleUrl += "?v=" + encodeURIComponent(version);
+          pycCacheKey = PYODIDE_VERSION + "|" + version;
+        }
       }
     } catch (e) { /* fall through to unversioned revalidated fetch */ }
     const resp = await fetch(bundleUrl,
@@ -97,6 +157,15 @@ async function ensureReady() {
     const buf = new Uint8Array(await resp.arrayBuffer());
     pyodide.FS.mkdirTree("/opt/ws");
     pyodide.unpackArchive(buf, "zip", { extractDir: "/opt/ws" });
+    // Unpacking stamps every file with the current time, which would make
+    // bytecode from an earlier page load look stale.
+    pyodide.runPython(`
+import os
+for _root, _dirs, _files in os.walk("/opt/ws"):
+    for _name in _files:
+        os.utime(os.path.join(_root, _name), (0, 0))
+`);
+    await restorePycCache();
     post({ type: "log", stream: "stdout", line: "[local-timing] bundle load+unpack " + (performance.now() - _bundleStart).toFixed(0) + "ms" });
     // Put the bundle first on sys.path and warm the equipment<->constants
     // circular import in the safe order (per project steering).
@@ -1252,5 +1321,7 @@ import util.pet_lookup, util.shell_value
     }
   } catch (err) {
     post({ type: "error", id, error: String(err && err.message ? err.message : err) });
+  } finally {
+    setTimeout(savePycCache, 0);
   }
 };
