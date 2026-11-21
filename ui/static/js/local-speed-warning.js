@@ -59,12 +59,12 @@ function _warningDisabled() {
 function _localOptOn() {
   return !!(window.settingsModal && window.settingsModal.runLocalOptimization);
 }
+// The run-locally flag is unknown until the settings arrive, and the benchmark
+// is pointless when it turns out to be on.
+let _optimizationSettingsLoaded = false;
+window.addEventListener('optimizationSettingsLoaded', () => { _optimizationSettingsLoaded = true; });
 function _settingsLoaded() {
-  // settingsModal exists once the modal component is constructed; the flags we
-  // read are populated by its async settings load. Treat the presence of the
-  // object as "safe to read" — the booleans default to false before load,
-  // which fails closed (no benchmark / no popup), which is the safe direction.
-  return !!window.settingsModal;
+  return _optimizationSettingsLoaded && !!window.settingsModal;
 }
 
 /** All hard gates that suppress both the benchmark and the popup. */
@@ -286,22 +286,12 @@ export function maybeShowLocalSpeedWarning() {
 
 /**
  * Called once from main.js on load. Schedules the per-browser benchmark when
- * settings are available; retries briefly until settingsModal exists.
+ * the optimization settings have loaded.
  */
 export function initLocalSpeedBenchmark() {
   const attempt = () => {
-    if (!_settingsLoaded()) return false;
-    _scheduleBenchmark();
-    return true;
+    if (_settingsLoaded()) _scheduleBenchmark();
   };
-  // Settings load is async; re-evaluate when they land, and also poll briefly
-  // in case the event already fired before this listener attached.
-  window.addEventListener('optimizationSettingsLoaded', () => { attempt(); });
-  // If the user turns OFF local opt or toggles the disable flag, nothing to do
-  // here (gates are re-read live on each maybeShow / schedule call).
-  let tries = 0;
-  const poll = setInterval(() => {
-    tries += 1;
-    if (attempt() || tries > 20) clearInterval(poll); // ~10s max
-  }, 500);
+  window.addEventListener('optimizationSettingsLoaded', attempt);
+  attempt();
 }
