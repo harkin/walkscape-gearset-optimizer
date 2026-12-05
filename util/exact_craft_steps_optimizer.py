@@ -190,33 +190,33 @@ class ExactCraftStepsOptimizer(ExactGearsetOptimizer):
 
     # ── numerator = (1+DR) * quality_prob(QO) ─────────────────────────────
     def numerator(self, X0, s):
-        dr = min(1.0, max(0.0, s.get("dr", 0.0)))
-        return (1.0 + dr) * self._qp(s.get("qo", 0.0))
+        return max(0.0, 1.0 + min(1.0, s.get("dr", 0.0))) * self._qp(s.get("qo", 0.0))
 
     def numerator_bound(self, X0, s, R):
-        dr = min(1.0, max(0.0, s.get("dr", 0.0) + R.get("dr", 0.0)))
+        dr = min(1.0, s.get("dr", 0.0) + R.get("dr", 0.0))
         qo = s.get("qo", 0.0) + R.get("qo", 0.0)
         qo_peak = self._qo_peak
-        return (1.0 + dr) * self._qp(qo_peak if qo > qo_peak else qo)
+        return max(0.0, 1.0 + dr) * self._qp(qo_peak if qo > qo_peak else qo)
 
     # ── steps = engine_steps/(oq+IF) + (1-NMC)*M0/oq (material-augmented) ──
     def steps(self, S0, kappa, WE_level, s):
         base = super().steps(S0, kappa, WE_level, s)          # = steps_per_action/(1+DA)
-        nmc = min(0.99, max(0.0, s.get("nmc", 0.0)))
+        nmc = min(0.99, s.get("nmc", 0.0))
         return base / self._oq_plus_if + (1.0 - nmc) * self._mat_per_output0
 
     def steps_lower_bound(self, S0, kappa, WE_level, s, R):
         base_lb = super().steps_lower_bound(S0, kappa, WE_level, s, R)
         # Max reachable NMC -> smallest material term -> admissible lower bound.
-        nmc_hi = min(0.99, max(0.0, s.get("nmc", 0.0) + R.get("nmc", 0.0)))
+        nmc_hi = min(0.99, s.get("nmc", 0.0) + R.get("nmc", 0.0))
         return base_lb / self._oq_plus_if + (1.0 - nmc_hi) * self._mat_per_output0
 
     def _saturation_caps(self, kappa, base_axis):
         """Craft objective saturating MAX axes for the tool-frontier headroom
         (fc-preopt Step 2 B). In addition to W (base class), the craft objective
-        HARD-clamps double_rewards and no-materials-consumed:
-            numerator = (1 + min(1.0,  max(0, DR))) * qp(QO)
-            steps     = ... + (1 - min(0.99, max(0, NMC))) * M0/oq
+        upper-clamps double_rewards and no-materials-consumed (negatives pass
+        through, as in crafting_tree.py):
+            numerator = max(0, 1 + min(1.0, DR)) * qp(QO)
+            steps     = ... + (1 - min(0.99, NMC)) * M0/oq
         so DR past 1.0 and NMC past 0.99 can never change the objective -> safe
         to cap in frontier dominance. NMC is omitted when there are no downstream
         materials (M0 == 0), where the axis is already inert. QO is intentionally
@@ -248,15 +248,14 @@ class ExactCraftStepsOptimizer(ExactGearsetOptimizer):
         s0qo = s0v[iqo] if has_qo else 0.0
 
         def _score(w, sa, sp, b, dr, nmc, qo, ub):
-            dr_c = 1.0 if dr > 1.0 else (0.0 if dr < 0.0 else dr)
+            num = 1.0 + (1.0 if dr > 1.0 else dr)
+            if num < 0.0:
+                num = 0.0
             if has_qo:
-                p = qp_peak if (ub and qo > qo_peak) else _qp(qo)
-                num = (1.0 + dr_c) * p
-            else:
-                num = 1.0 + dr_c
+                num *= qp_peak if (ub and qo > qo_peak) else _qp(qo)
             st = _sb(w, sa, sp, b) / oq_plus_if
             if has_nmc:
-                nmc_c = 0.99 if nmc > 0.99 else (0.0 if nmc < 0.0 else nmc)
+                nmc_c = 0.99 if nmc > 0.99 else nmc
                 st += (1.0 - nmc_c) * mat0
             return num / st
 
