@@ -9,6 +9,7 @@ from util.character_export_util import Character
 from util.exact_activity_xp_optimizer import ExactXpOptimizer
 from util.exact_craft_steps_optimizer import exact_craft_steps_optimize
 from util.exact_gearset_optimizer import ExactPoolCache
+from util.exact_target_rate_optimizer import ExactFineRateOptimizer
 
 
 _ALL_SKILLS = [
@@ -125,3 +126,23 @@ def test_collectible_stats_receive_activity():
     other = Activity.ANTIQUE_MARKET_ASSESSOR
     assert pc.activity_signature("agility", None, Activity.SLEDDING) != pc.activity_signature("agility", None, other)
     assert pc.activity_signature("agility", None, other) == pc.activity_signature("agility", None, None)
+
+
+def test_fine_rate_probes_fmf_when_c0_is_zero():
+    """ExactFineRateOptimizer must probe _k_fmf even when C0 == 0 (IF-only fine target)."""
+    char = _make_char({
+        Item.SHELL_SNATCHER: 1,
+        Item.BRONZE_HATCHET.ETERNAL: 1,
+        Item.FINE_PEARL_RING: 1,         # +6% FMF -> beats a 2nd Gold ruby ring (+3% DR)
+        Item.GOLD_RUBY_RING.ETERNAL: 2,  # +3% DR each (would take both rings if _k_fmf == 0)
+    })
+
+    opt = ExactFineRateOptimizer("Sea shell (Fine)")
+    gs = opt.optimize(Activity.CUT_PINE_TREES, char)
+
+    assert opt._C0 == 0.0
+    assert opt._k_fmf > 0.0
+    assert gs is not None
+    picked = {v.name for v in gs.values() if v is not None}
+    assert "Shell snatcher" in picked
+    assert "Fine pearl ring" in picked
