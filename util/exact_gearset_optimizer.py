@@ -155,11 +155,16 @@ def _unrolled_vec_add(nax):
     return fn
 
 
+def has_activity_gate(it):
+    gs = getattr(it, "gated_stats", None)
+    return isinstance(gs, dict) and bool(gs.get("activity"))
+
+
 class ExactPoolCache:
-    """Reusable per-character inventory, keyword/token, and (skill, location)
-    item-stat cache shared across exact solves in one run (e.g. a goals report).
-    Never holds set-piece-dependent stats (exact make()/prepare() evaluate items
-    with no set_piece_counts)."""
+    """Reusable per-character inventory, keyword/token, and (skill, location,
+    activity) item-stat cache shared across exact solves in one run (e.g. a
+    goals report). Never holds set-piece-dependent stats (exact make()/prepare()
+    evaluate items with no set_piece_counts)."""
 
     def __init__(self, character):
         self.character = character
@@ -197,10 +202,13 @@ class ExactPoolCache:
 
         self.by_slot = dict(by_slot)
         self.owned_qty = owned_qty
+        self._activity_gated = tuple(
+            it for it in itertools.chain(*by_slot.values(), getattr(character, "collectibles", None) or ())
+            if has_activity_gate(it))
         self._kw_tok_cache = {}
-        self._item_stats_by_ctx = {}  # (skill, loc_key) -> (location, {id(it): stats})
-        self._coll_stats_by_ctx = {}  # (skill, loc_key) -> (location, tuple(coll_stats))
-        self._axes_by_ctx = {}        # (skill, loc_key) -> (location, all_keys, if_axes)
+        self._item_stats_by_ctx = {}  # (skill, loc_key, act_key) -> (location, {id(it): stats})
+        self._coll_stats_by_ctx = {}  # (skill, loc_key, act_key) -> (location, tuple(coll_stats))
+        self._axes_by_ctx = {}        # (skill, loc_key, act_key) -> (location, all_keys, if_axes)
 
     def item_kws_tokens(self, it):
         iid = id(it)
@@ -215,6 +223,20 @@ class ExactPoolCache:
             hit = (kws, toks)
             self._kw_tok_cache[iid] = hit
         return hit
+
+    def activity_signature(self, skill, location, activity, extra_items=()):
+        """Resolved stats of every activity-gated item, collectible and extra
+        item: the only stats that vary with the activity, so activities with
+        equal signatures resolve every item the same."""
+        sig = []
+        for it in itertools.chain(self._activity_gated, filter(has_activity_gate, extra_items)):
+            try:
+                st = it.get_stats_for_skill(skill=skill, location=location, activity=activity,
+                                            character=self.character)
+            except Exception:
+                st = {}
+            sig.append(tuple(sorted(st.items())))
+        return tuple(sig)
 
     def _ctx_key(self, skill, location, activity=None):
         loc_key = location if (location is None or isinstance(location, str)) else id(location)
@@ -235,8 +257,8 @@ class ExactPoolCache:
         self._item_stats_by_ctx[key] = (location, mp)
         return mp
 
-    def collectible_stats(self, skill, location):
-        key = self._ctx_key(skill, location)
+    def collectible_stats(self, skill, location, activity=None):
+        key = self._ctx_key(skill, location, activity)
         entry = self._coll_stats_by_ctx.get(key)
         if entry is not None and (entry[0] is location or entry[0] == location):
             return entry[1]
@@ -245,7 +267,7 @@ class ExactPoolCache:
             if not hasattr(col, "get_stats_for_skill"):
                 continue
             try:
-                coll_stats.append(col.get_stats_for_skill(skill, location=location))
+                coll_stats.append(col.get_stats_for_skill(skill, location=location, activity=activity))
             except Exception:
                 continue
         res = tuple(coll_stats)
@@ -1424,7 +1446,7 @@ class ExactGearsetOptimizer:
             out.append(ns)
         return out
 
-    def _build_base_axis(self, base_stats, character, skill, location, input_item):
+    def _build_base_axis(self, base_stats, character, skill, location, input_item, activity=None):
         """Baseline axis-stat vector (service base_stats + always-on collectibles
         + input-item stats), folded through _vec at the CURRENT recipe's k-scale.
         Independent of the item pools, so it's recomputed fresh per recipe even
@@ -1440,13 +1462,13 @@ class ExactGearsetOptimizer:
         base = {a: 0.0 for a in self.AXES}
         for ax, val in self._vec(base_stats or {}).items():
             base[ax] = base.get(ax, 0.) + val
-        for cst in self._pool_cache.collectible_stats(skill, location):
+        for cst in self._pool_cache.collectible_stats(skill, location, activity=activity):
             for ax, val in self._vec(cst).items():
                 base[ax] = base.get(ax, 0.) + val
         if input_item is not None and hasattr(input_item, "get_stats_for_skill"):
             try:
                 for ax, val in self._vec(input_item.get_stats_for_skill(
-                        skill=skill, location=location, character=character)).items():
+                        skill=skill, location=location, activity=activity, character=character)).items():
                     base[ax] = base.get(ax, 0.) + val
             except Exception:
                 pass
@@ -1764,6 +1786,8 @@ class ExactGearsetOptimizer:
         if _sf is not None:
             self.STEP_FLOOR = int(_sf)
         n_tools = character.get_tool_slots()
+        self._pets = tuple(pets or ())
+        self._consumables = tuple(consumables or ())
         self.prepare(activity, character, skill, location, X0, S0, kappa, WE_level)
         # Capture the axis model AFTER prepare() — a category's prepare() (e.g.
         # coins) may extend AXES/AXIS_MAP with per-activity numerator axes.
@@ -1780,6 +1804,8 @@ class ExactGearsetOptimizer:
             (str(r.get("keyword", "")).lower(), str(r.get("skill", "")).lower(), int(r.get("level", 0) or 0))
             for r in ((getattr(activity, "requirements", {}) or {}).get("keyword_level_requirements") or [])
         ))
+        _pc = self._pool_cache
+        _act_key = _pc.activity_signature(skill, location, activity, self._pets + self._consumables)
 
         # ── frontier reuse fast-path (recipe-gated) ─────────────────────────
         # If a frontier cache is provided (recipe-chest solves only) and we've
@@ -1803,6 +1829,7 @@ class ExactGearsetOptimizer:
                 _kwlr,
                 bool(self._one_time),
                 _k_sig,
+                _act_key,
             )
             _hit = _fcache.get(_fkey)
             if _hit is not None:
@@ -1810,7 +1837,7 @@ class ExactGearsetOptimizer:
                 _f = self._C0 / _C0b
                 _FGr = self._rescale_acoins(_FG, _f)
                 _FAr = self._rescale_acoins(_FA, _f)
-                _base = self._build_base_axis(base_stats, character, skill, location, input_item)
+                _base = self._build_base_axis(base_stats, character, skill, location, input_item, activity=activity)
                 _r, _load, _s = self._combine_best(_FGr, _FAr, reqs, X0, S0, kappa, WE_level, _base)
                 if _load is None:
                     return None
@@ -1826,7 +1853,7 @@ class ExactGearsetOptimizer:
         if (_mcache is not None and getattr(self, "_MITM_ENABLED", False)
                 and not getattr(self, "GREEDY_SEED_ONLY", False)
                 and not getattr(self, "_ESTIMATE_ONLY", False)):
-            _base_pre = self._build_base_axis(base_stats, character, skill, location, input_item)
+            _base_pre = self._build_base_axis(base_stats, character, skill, location, input_item, activity=activity)
             _mkey = (
                 self._frontier_key(character, skill, location, reqs, pets, consumables),
                 int(n_tools),
@@ -1835,6 +1862,7 @@ class ExactGearsetOptimizer:
                 tuple((a, round(float(_base_pre.get(a, 0.0)), 8)) for a in AXES),
                 _kwlr,
                 bool(self._one_time),
+                _act_key,
             )
             _mhit = _mcache.get(_mkey)
             if _mhit is not None:
@@ -1848,7 +1876,6 @@ class ExactGearsetOptimizer:
                 if _load is not None:
                     return self._reconstruct_gearset(_load, _rs, _rm, _rp, _nt)
 
-        _pc = self._pool_cache
         owned_qty = _pc.owned_qty
         # Drop candidates that can never satisfy the activity's tool
         # keyword-level requirement (e.g. a Mining-40 Tarsilium pickaxe for
@@ -2179,7 +2206,7 @@ class ExactGearsetOptimizer:
         slots["pet"] = self._prune(make(pets or []), reqs)
         slots["consumable"] = self._prune(make(consumables or []), reqs)
         base = (_base_pre if _base_pre is not None
-                else self._build_base_axis(base_stats, character, skill, location, input_item))
+                else self._build_base_axis(base_stats, character, skill, location, input_item, activity=activity))
 
         # dynamic set meta-items from gated_stats['set_pieces'] over OWNED pieces.
         # Filter out metas whose set bonus adds ZERO gain on self.AXES beyond the
@@ -2225,6 +2252,7 @@ class ExactGearsetOptimizer:
                                 base_tot[ax] = base_tot.get(ax, 0.) + val
                             try:
                                 st = itm.get_stats_for_skill(skill=skill, location=location,
+                                                             activity=activity,
                                                              character=character,
                                                              set_piece_counts={sname: r})
                             except Exception:
