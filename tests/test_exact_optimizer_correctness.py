@@ -205,3 +205,28 @@ def test_prune_tool_candidates_respects_nontool_keyword_supply():
         nontool_kw_max={"light source": 0},
     )
     assert {it.id for it in kept_strict} == {"prov"}
+
+
+def test_forced_negative_xp_bails_to_none():
+    """A forced (base) XP multiplier below zero flips monotonicity: bail to None."""
+    char = _make_char({Item.BRONZE_PICKAXE.ETERNAL: 1, Item.MINING_HELMET: 1, Item.CAPE_OF_ACHIEVER: 1})
+    res = ExactXpOptimizer().optimize(Activity.MINE_COPPER_ORE, char, base_stats={"bonus_xp_percent": -2.0})
+    assert res is None
+
+
+def test_optional_negative_xp_candidate_still_solves():
+    """An optional -200% XP consumable (Mud pie (Fine)) must not stop the exact solve."""
+    char = _make_char({Item.BRONZE_PICKAXE.ETERNAL: 1, Item.MINING_HELMET: 1})
+    res = ExactXpOptimizer().optimize(Activity.MINE_COPPER_ORE, char, consumables=[Consumable.MUD_PIE_FINE])
+    assert res is not None
+    assert res.get("consumable") is None
+    assert res["tool0"].name == "Bronze pickaxe (Eternal)"
+
+
+def test_banned_keyword_groups_share_a_token():
+    pc = ExactPoolCache(_make_char({}))
+    rod = SimpleNamespace(keywords=["Fishing rod"])
+    net = SimpleNamespace(keywords=["Fishing net"])
+    _, rod_toks = pc.item_kws_tokens(rod)
+    _, net_toks = pc.item_kws_tokens(net)
+    assert rod_toks & net_toks, "Fishing rod and Fishing net must share a banned-group token"

@@ -171,6 +171,10 @@ class ExactPoolCache:
         self._excluded_kw = frozenset(
             str(x).lower() for x in getattr(wc, "EXCLUDED_TOOL_KEYWORDS", set())
         )
+        self._banned_groups = tuple(
+            frozenset(str(x).lower() for x in grp)
+            for grp in getattr(wc, "BANNED_KEYWORD_GROUPS", ())
+        )
         from util.optimization_utils import filter_items_by_quality
 
         by_slot = defaultdict(list)
@@ -219,8 +223,12 @@ class ExactPoolCache:
             _kw_src = (list(getattr(it, "keywords", []) or ())
                        + list(getattr(it, "counts_as_keywords", []) or ()))
             kws = tuple(str(k).lower() for k in _kw_src)
-            toks = frozenset(kw for kw in kws if kw not in self._excluded_kw)
-            hit = (kws, toks)
+            toks = {kw for kw in kws if kw not in self._excluded_kw}
+            # A shared token makes items mutually exclusive, so one token per
+            # banned group keeps any two of its members apart.
+            toks.update(f"__banned_group_{gi}__"
+                        for gi, grp in enumerate(self._banned_groups) if toks & grp)
+            hit = (kws, frozenset(toks))
             self._kw_tok_cache[iid] = hit
         return hit
 
@@ -1483,6 +1491,11 @@ class ExactGearsetOptimizer:
                 pass
         return base
 
+    def _is_monotone_safe(self, X0, base, slots, metas):
+        """Whether the objective stays monotone over this candidate pool;
+        False makes the solve return None. Subclasses override it."""
+        return True
+
     def _reconstruct_gearset(self, load, refs_single, refs_meta, refs_pool, n_tools):
         """Map a combine `load` (list of (slot_label, cid)) back to a
         {slot: Item} gearset using the reference maps. Shared by the fresh-build
@@ -2370,6 +2383,9 @@ class ExactGearsetOptimizer:
                                 {it.id: refs_pool[it.id]
                                  for it in slots["tools"] if it.id in refs_pool})
         self._last_tool_frontier = len(slots["tools"])
+
+        if not self._is_monotone_safe(X0, base, slots, metas):
+            return None
 
         # ── plateau-dump gating (target activity only) ────────────────────
         self._cur_activity_name = str(getattr(activity, "name", "") or "").lower()

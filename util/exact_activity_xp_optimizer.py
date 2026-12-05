@@ -74,6 +74,20 @@ class ExactXpOptimizer(ExactGearsetOptimizer):
     per expected step. Axis model is the engine default (A_xp, P_xp drive the
     numerator; W/S_pct/S_add/B drive the shared steps denominator)."""
 
+    def _is_monotone_safe(self, X0, base, slots, metas):
+        # Dominance and bounds assume (X0 + A_xp) and (1 + P_xp) stay >= 0.
+        # A gearset with one negative factor scores below any valid gearset
+        # without one (no required keyword forces a negative today), so it is
+        # never chosen; with both negative the product turns positive. A forced
+        # (base) negative is unsound on its own.
+        if X0 + base.get("A_xp", 0.0) < 0.0 or 1.0 + base.get("P_xp", 0.0) < 0.0:
+            return False
+        groups = [[it.stats for it in lst] for lst in slots.values()]
+        groups += [[m.stats] for m in metas]
+        min_a = base.get("A_xp", 0.0) + sum(min([st.get("A_xp", 0.0) for st in g] + [0.0]) for g in groups)
+        min_p = base.get("P_xp", 0.0) + sum(min([st.get("P_xp", 0.0) for st in g] + [0.0]) for g in groups)
+        return X0 + min_a >= 0.0 or 1.0 + min_p >= 0.0
+
     def numerator(self, X0, s):
         return (X0 + s["A_xp"]) * (1.0 + s["P_xp"])
 
