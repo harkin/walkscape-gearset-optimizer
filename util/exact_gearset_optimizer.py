@@ -515,7 +515,8 @@ class ExactGearsetOptimizer:
             kept.append(it)
         return kept
 
-    def _prune_tool_candidates(self, tools, refs_single, reqs, excluded_kw, set_names):
+    def _prune_tool_candidates(self, tools, refs_single, reqs, excluded_kw, set_names,
+                               nontool_kw_max=None):
         """Exact pre-frontier pruning of the tool pool (runs before
         pool_frontier). Three passes, each provably exact — every removed tool
         can never appear in an optimal bundle:
@@ -539,7 +540,8 @@ class ExactGearsetOptimizer:
           #3 Required-keyword conflict cull. For each required keyword, take the
              intersection of the full keyword lists of ALL its providers; any
              banned keyword in that intersection is guaranteed to be in every
-             valid bundle's ban set (a provider is mandatory), so any tool that
+             valid bundle's ban set (a provider is mandatory unless non-tool
+             slots can cover the keyword, which skips it), so any tool that
              shares it and provides NO required keyword can never be worn — cull
              it. Tools providing some required keyword are never culled (they
              may be needed for that role).
@@ -617,7 +619,9 @@ class ExactGearsetOptimizer:
         tools = kept
 
         # #3 — required-keyword conflict cull
-        for rk in reqs:
+        for rk, need in reqs.items():
+            if nontool_kw_max is not None and nontool_kw_max.get(rk, 0) >= need:
+                continue
             providers = [it for it in tools if rk in it.keywords]
             if not providers:
                 continue
@@ -2175,8 +2179,15 @@ class ExactGearsetOptimizer:
         self._last_tool_pool_in = len(_tool_its)   # diag (fc-preopt [FC-BNB])
         if getattr(self, "_TOOL_CAND_PRUNE", True):
             _n0 = len(_tool_its)
+            _nt_pools = [slots[sl] for sl in (*self.SINGLE, "ring1", "ring2")]
+            _nontool_kw_max = {
+                rk: sum(max((it.keywords.count(rk) for it in pl), default=0) for pl in _nt_pools)
+                    + any(rk in _pc.item_kws_tokens(p)[0] for p in self._pets)
+                    + any(rk in _pc.item_kws_tokens(c)[0] for c in self._consumables)
+                for rk in reqs}
             _tool_its = self._prune_tool_candidates(
-                _tool_its, refs_single, reqs, _excluded_kw, _set_names)
+                _tool_its, refs_single, reqs, _excluded_kw, _set_names,
+                nontool_kw_max=_nontool_kw_max)
             if getattr(self, "_POOL_DIAG", False):
                 print(f"[TOOL-PRUNE] {getattr(activity, 'name', '?')} "
                       f"tools {_n0} -> {len(_tool_its)}")
