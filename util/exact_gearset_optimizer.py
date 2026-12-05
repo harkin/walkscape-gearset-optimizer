@@ -663,11 +663,22 @@ class ExactGearsetOptimizer:
                     for i in range(n)]
         slot_kw = [{k: max([o.keywords.count(k) for o in cand[i]] + [0]) for k in reqs}
                    for i in range(n)]
+        cap_axis = self.CAP_AXIS
+        slot_min_W = [min([o.stats.get(cap_axis, 0.) for o in cand[i]] + [0.]) for i in range(n)]
 
         R = {a: [0.] * (n + 1) for a in AXES}
         RKW = [{k: 0 for k in reqs} for _ in range(n + 1)]
+        # Most negative W the slots from i on can still add: pool_capped (which
+        # ignores W) is only sound if W stays saturated even then.
+        min_rem_W = [0.] * (n + 1)
         for i in range(n - 1, -1, -1):
             ms = metas_at[i]
+            ex = 0.0
+            for m, _ in ms:
+                d = m.stats.get(cap_axis, 0.) - sum(slot_min_W[j] for j in meta_idxs[m.id])
+                if d < ex:
+                    ex = d
+            min_rem_W[i] = min_rem_W[i + 1] + slot_min_W[i] + ex
             for a in self.MAX_AXES:
                 ex = 0.0
                 for m, _ in ms:
@@ -708,7 +719,6 @@ class ExactGearsetOptimizer:
         _NEG_INF = float("-inf")
         best = {"r": _NEG_INF, "tb": _NEG_INF, "nfill": _NEG_INF, "load": None, "s": None}
         _nodes = [0]; _aborted = [False]; _seed_stop = [False]
-        cap_axis = self.CAP_AXIS
         node_budget = self.NODE_BUDGET
         _add = operator.add
 
@@ -787,7 +797,9 @@ class ExactGearsetOptimizer:
                 rec(idx + 1, filled, s, tally, used, ban, chosen, tb); return
             sn = order[idx]
             is_rA = (idx == _pair_rA); is_rB = (idx == _pair_rB)
-            _pool = pool_capped[idx] if (WE_level + s[cap_axis] >= kappa - 1e-12) else pool_full[idx]
+            _pool = (pool_capped[idx]
+                     if (WE_level + s[cap_axis] + min_rem_W[idx] >= kappa - 1e-12)
+                     else pool_full[idx])
             for it, itv, kwc in _pool:
                 if used.get(it.id, 0) >= it.qty:
                     continue
