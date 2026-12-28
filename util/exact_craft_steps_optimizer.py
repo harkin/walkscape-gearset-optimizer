@@ -33,7 +33,7 @@ already computes exact steps/target — the driver uses that directly and this
 module is recipe-only.
 """
 
-from util.exact_gearset_optimizer import ExactGearsetOptimizer
+from util.exact_gearset_optimizer import ExactGearsetOptimizer, _STEPS_BODY, inline_objective
 
 # QUALITY_TIERS ordering must match ui/crafting_tree (Normal .. Eternal ascending).
 QUALITY_TIERS = ['Normal', 'Good', 'Great', 'Excellent', 'Perfect', 'Eternal']
@@ -230,62 +230,36 @@ class ExactCraftStepsOptimizer(ExactGearsetOptimizer):
         return caps
 
     def _combine_objective(self, s0v, X0, S0, kappa, WE_level):
-        AXES = self.AXES
-        iW = AXES.index("W"); iSa = AXES.index("S_add")
-        iSp = AXES.index("S_pct"); iB = AXES.index("B"); idr = AXES.index("dr")
-        has_nmc = "nmc" in AXES
-        inmc = AXES.index("nmc") if has_nmc else -1
-        has_qo = self._apply_quality and ("qo" in AXES)
-        iqo = AXES.index("qo") if has_qo else -1
-        oq_plus_if = self._oq_plus_if
-        mat0 = self._mat_per_output0
-        _qp = self._qp
-        qo_peak = self._qo_peak
-        qp_peak = _qp(qo_peak) if has_qo else 1.0
-        _sb = self._steps_fn(S0, kappa, WE_level)
-        s0W = s0v[iW]; s0Sa = s0v[iSa]; s0Sp = s0v[iSp]; s0B = s0v[iB]; s0dr = s0v[idr]
-        s0nmc = s0v[inmc] if has_nmc else 0.0
-        s0qo = s0v[iqo] if has_qo else 0.0
-
-        def _score(w, sa, sp, b, dr, nmc, qo, ub):
-            dr_c = 1.0 if dr > 1.0 else (0.0 if dr < 0.0 else dr)
-            if has_qo:
-                p = qp_peak if (ub and qo > qo_peak) else _qp(qo)
-                num = (1.0 + dr_c) * p
-            else:
-                num = 1.0 + dr_c
-            st = _sb(w, sa, sp, b) / oq_plus_if
-            if has_nmc:
-                nmc_c = 0.99 if nmc > 0.99 else (0.0 if nmc < 0.0 else nmc)
-                st += (1.0 - nmc_c) * mat0
-            return num / st
-
-        def pair_ub(a, b):
-            return _score(s0W + a[iW] + b[iW], s0Sa + a[iSa] + b[iSa],
-                          s0Sp + a[iSp] + b[iSp], s0B + a[iB] + b[iB],
-                          s0dr + a[idr] + b[idr],
-                          (s0nmc + a[inmc] + b[inmc]) if has_nmc else 0.0,
-                          (s0qo + a[iqo] + b[iqo]) if has_qo else 0.0, True)
+        has_nmc = "nmc" in self.AXES
+        has_qo = self._apply_quality and ("qo" in self.AXES)
+        st_expr = "st / oq_plus_if"
+        if has_nmc:
+            st_expr += " + (1.0 - (0.99 if nmc > 0.99 else (0.0 if nmc < 0.0 else nmc))) * mat0"
+        dr_expr = "1.0 + (1.0 if dr > 1.0 else (0.0 if dr < 0.0 else dr))"
+        consts = {
+            "S0": S0, "kappa": kappa, "WE_level": WE_level,
+            "step_floor": self.STEP_FLOOR, "oq_plus_if": self._oq_plus_if,
+        }
+        if has_nmc:
+            consts["mat0"] = self._mat_per_output0
+        if not has_qo:
+            body = _STEPS_BODY + f"r = ({dr_expr}) / ({st_expr})"
+            return inline_objective(self.AXES, body, consts)(**consts, s0v=s0v)
+        consts.update(qp_get=self._qp_cache.get, qp=self._qp,
+                      qo_peak=self._qo_peak, qp_peak=self._qp(self._qo_peak))
+        exact_body = (_STEPS_BODY
+                      + "p = qp_get(qo)\n"
+                      + "if p is None:\n    p = qp(qo)\n"
+                      + f"r = (({dr_expr}) * p) / ({st_expr})")
+        ub_body = (_STEPS_BODY
+                   + "if qo > qo_peak:\n    p = qp_peak\n"
+                   + "else:\n    p = qp_get(qo)\n    if p is None:\n        p = qp(qo)\n"
+                   + f"r = (({dr_expr}) * p) / ({st_expr})")
+        _, exact_gear = inline_objective(self.AXES, exact_body, consts)(**consts, s0v=s0v)
+        pair_ub, ub_gear = inline_objective(self.AXES, ub_body, consts)(**consts, s0v=s0v)
 
         def gear(gv):
-            gW = s0W + gv[iW]; gSa = s0Sa + gv[iSa]; gSp = s0Sp + gv[iSp]
-            gB = s0B + gv[iB]; gdr = s0dr + gv[idr]
-            gnmc = (s0nmc + gv[inmc]) if has_nmc else 0.0
-            gqo = (s0qo + gv[iqo]) if has_qo else 0.0
-
-            def block_ub(b):
-                return _score(gW + b[iW], gSa + b[iSa], gSp + b[iSp], gB + b[iB],
-                              gdr + b[idr],
-                              (gnmc + b[inmc]) if has_nmc else 0.0,
-                              (gqo + b[iqo]) if has_qo else 0.0, True)
-
-            def scores(avs):
-                return [_score(gW + av[iW], gSa + av[iSa], gSp + av[iSp], gB + av[iB],
-                               gdr + av[idr],
-                               (gnmc + av[inmc]) if has_nmc else 0.0,
-                               (gqo + av[iqo]) if has_qo else 0.0, False)
-                        for av in avs]
-            return block_ub, scores
+            return ub_gear(gv)[0], exact_gear(gv)[1]
         return pair_ub, gear
 
 
