@@ -74,6 +74,18 @@ class ExactXpOptimizer(ExactGearsetOptimizer):
     per expected step. Axis model is the engine default (A_xp, P_xp drive the
     numerator; W/S_pct/S_add/B drive the shared steps denominator)."""
 
+    def prepare(self, activity, character, skill, location, X0, S0, kappa, WE_level):
+        self._X0 = X0
+
+    def _product_factors(self):
+        if not (getattr(self, "_X0", 0.0) > 0.0):
+            return None, {}
+        return [
+            ("X0 + A_xp", ("A_xp",)),
+            ("1.0 + P_xp", ("P_xp",)),
+            ("1.0 + (B if B < 1.0 else 1.0)", ("B",)),
+        ], {"X0": self._X0}
+
     def numerator(self, X0, s):
         return (X0 + s["A_xp"]) * (1.0 + s["P_xp"])
 
