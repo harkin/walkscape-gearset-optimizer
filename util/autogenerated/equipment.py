@@ -128,6 +128,7 @@ class CraftedItem:
         self._quality_stats = quality_stats
         self._quality_values = quality_values or {}
         self.requirements = requirements or []
+        self._merged_stats_cache: Dict[str, dict] = {}
 
     @staticmethod
     def _deep_merge(base: dict, overlay: dict) -> dict:
@@ -140,7 +141,10 @@ class CraftedItem:
         return result
 
     def _get_quality(self, quality: str) -> ItemInstance:
-        stats = CraftedItem._deep_merge(self._base_stats, self._quality_stats.get(quality, {}))
+        stats = self._merged_stats_cache.get(quality)
+        if stats is None:
+            stats = CraftedItem._deep_merge(self._base_stats, self._quality_stats.get(quality, {}))
+            self._merged_stats_cache[quality] = stats
         value = self._quality_values.get(quality, self.value)
         return ItemInstance(
             f"{self.name} ({quality})", self.uuid, stats, self.slot,
