@@ -24,7 +24,6 @@ runs calculate_tree for the authoritative per-node metrics + summary. No
 route-trial fan-out. Validated ~10s on report snapshot 938d048e (2m23s+ heuristic
 timeout).
 """
-import copy
 import json
 import time
 
@@ -496,8 +495,27 @@ _FILL_CRAFT_AXES = frozenset(_DOM_CRAFT_MORE | _DOM_LESS_IS_BETTER)
 _FILL_SLOTS = _DOM_GEAR_SLOTS + ('primary', 'secondary')
 
 
+def _clone_nodes(nodes):
+    """Shallow-clone node list and mutable per-node dicts for route trials.
+    Read-only fields like available_sources are shared safely."""
+    out = []
+    for n in nodes:
+        c = dict(n)
+        gc = c.get('gear_config')
+        if isinstance(gc, dict):
+            c['gear_config'] = dict(gc)
+        m = c.get('metrics')
+        if isinstance(m, dict):
+            c['metrics'] = dict(m)
+        ls = c.get('locked_slots')
+        if isinstance(ls, dict):
+            c['locked_slots'] = dict(ls)
+        out.append(c)
+    return out
+
+
 def _fill_empty_slots_global(gear, skill, location, character, log, session_uuid,
-                             hidden_items=None, owned_keys=None):
+                             hidden_items=None, owned_keys=None, leaf_memo=None):
     """Dummy pass: fill each EMPTY equip slot with the best owned item that adds
     a beneficial GLOBAL stat (item-finding / XP / inventory) and carries NO
     craft-steps stat.
@@ -514,75 +532,98 @@ def _fill_empty_slots_global(gear, skill, location, character, log, session_uuid
     skipped when the main hand holds a two-handed item."""
     if not isinstance(gear, dict):
         return gear
-    hidden_items = hidden_items or set()
-
-    def _stats(item):
-        if item is None or not hasattr(item, 'get_stats_for_skill'):
-            return {}
-        try:
-            st = item.get_stats_for_skill(skill, location=location, character=character) or {}
-        except Exception:
-            return {}
-        return {k: float(v) for k, v in st.items() if v}
-
-    def _is_neutral_beneficial(item):
-        """(benefit_score, distinct_benefit_count) if the item is craft-neutral
-        (no craft-steps stat, so it cannot change steps) AND adds some positive
-        non-craft stat without a negative one, else None.
-
-        Beneficial = ANY positive stat outside the craft axes. That covers
-        every item-finding category (e.g. ItemFindingCategory.ADVENTURERS_GUILD_
-        TOKENS on the Adventuring buckler), global XP, inventory space, etc. —
-        exactly the 'global stats' an empty slot throws away."""
-        st = _stats(item)
-        if not st:
-            return None
-        # Any craft-axis stat => the solve owns this decision; skip.
-        if any(st.get(k) for k in _FILL_CRAFT_AXES):
-            return None
-        # Stats the caller's own solve already judged (e.g. target finds).
-        if owned_keys and any(st.get(k) for k in owned_keys):
-            return None
-        score = 0.0
-        cnt = 0
-        for k, v in st.items():
-            if k in _FILL_CRAFT_AXES:
-                continue
-            if v < 0:
-                return None  # net-harmful on some global axis — never equip
-            if v > 0:
-                score += v
-                cnt += 1
-        return (score, cnt) if score > 0 else None
-
-    # Owned, unlocked, non-hidden candidates bucketed per fill slot.
-    by_slot = {}
-    for it, qty in (getattr(character, 'items', {}) or {}).items():
-        if not qty or not hasattr(it, 'slot'):
-            continue
-        if it in hidden_items:
-            continue
-        if hasattr(it, 'is_unlocked'):
-            try:
-                if not it.is_unlocked(character, ignore_gear_requirements=True):
-                    continue
-            except Exception:
-                pass
-        sl = getattr(it, 'slot', None)
-        targets = (['ring1', 'ring2'] if sl in ('ring', 'rings') else [sl])
-        for t in targets:
-            if t in _FILL_SLOTS:
-                by_slot.setdefault(t, []).append(it)
-
     # Off-hand guard: a two-handed main hand forbids a secondary item.
     _primary = gear.get('primary')
     _two_handed = bool(getattr(_primary, 'is_two_handed', False)
                        or getattr(_primary, 'two_handed', False))
-    # Quantity-aware usage: never equip MORE copies of an owned item than the
-    # player has. The solve's own picks count against the budget first; then a
-    # second ring of the same type is allowed only if a second copy is owned.
-    owned_qty = {id(it): int(qty)
-                 for it, qty in (getattr(character, 'items', {}) or {}).items() if qty}
+    empty_slots = [s for s in _FILL_SLOTS
+                   if gear.get(s) is None and not (s == 'secondary' and _two_handed)]
+    if not empty_slots:
+        return gear
+    hidden_items = hidden_items or set()
+
+    _cache = leaf_memo.setdefault('__fill_empty_cache__', {}) if leaf_memo is not None else None
+    _ck = (skill, str(location), frozenset(owned_keys or ()), id(character)) if _cache is not None else None
+    _cached = _cache.get(_ck) if _ck is not None else None
+
+    if _cached is not None:
+        ranked, owned_qty = _cached
+    else:
+        def _stats(item):
+            if item is None or not hasattr(item, 'get_stats_for_skill'):
+                return {}
+            try:
+                st = item.get_stats_for_skill(skill, location=location, character=character) or {}
+            except Exception:
+                return {}
+            return {k: float(v) for k, v in st.items() if v}
+
+        def _is_neutral_beneficial(item):
+            """(benefit_score, distinct_benefit_count) if the item is craft-neutral
+            (no craft-steps stat, so it cannot change steps) AND adds some positive
+            non-craft stat without a negative one, else None.
+
+            Beneficial = ANY positive stat outside the craft axes. That covers
+            every item-finding category (e.g. ItemFindingCategory.ADVENTURERS_GUILD_
+            TOKENS on the Adventuring buckler), global XP, inventory space, etc. —
+            exactly the 'global stats' an empty slot throws away."""
+            st = _stats(item)
+            if not st:
+                return None
+            # Any craft-axis stat => the solve owns this decision; skip.
+            if any(st.get(k) for k in _FILL_CRAFT_AXES):
+                return None
+            # Stats the caller's own solve already judged (e.g. target finds).
+            if owned_keys and any(st.get(k) for k in owned_keys):
+                return None
+            score = 0.0
+            cnt = 0
+            for k, v in st.items():
+                if k in _FILL_CRAFT_AXES:
+                    continue
+                if v < 0:
+                    return None  # net-harmful on some global axis — never equip
+                if v > 0:
+                    score += v
+                    cnt += 1
+            return (score, cnt) if score > 0 else None
+
+        # Owned, unlocked, non-hidden candidates bucketed per fill slot.
+        by_slot = {}
+        owned_qty = {}
+        for it, qty in (getattr(character, 'items', {}) or {}).items():
+            if not qty:
+                continue
+            owned_qty[id(it)] = int(qty)
+            if not hasattr(it, 'slot'):
+                continue
+            if it in hidden_items:
+                continue
+            if hasattr(it, 'is_unlocked'):
+                try:
+                    if not it.is_unlocked(character, ignore_gear_requirements=True):
+                        continue
+                except Exception:
+                    pass
+            sl = getattr(it, 'slot', None)
+            targets = (['ring1', 'ring2'] if sl in ('ring', 'rings') else [sl])
+            for t in targets:
+                if t in _FILL_SLOTS:
+                    by_slot.setdefault(t, []).append(it)
+
+        ranked = {}
+        for slot in _FILL_SLOTS:
+            cands = []
+            for cand in by_slot.get(slot, []):
+                sc = _is_neutral_beneficial(cand)
+                if sc is None:
+                    continue
+                cands.append((sc[0], sc[1], getattr(cand, 'name', '') or '', cand))
+            cands.sort(key=lambda x: x[:3], reverse=True)
+            ranked[slot] = cands
+        if _ck is not None:
+            _cache[_ck] = (ranked, owned_qty)
+
     used = {}
     for s in _FILL_SLOTS:
         g = gear.get(s)
@@ -590,25 +631,14 @@ def _fill_empty_slots_global(gear, skill, location, character, log, session_uuid
             used[id(g)] = used.get(id(g), 0) + 1
 
     filled = []
-    for slot in _FILL_SLOTS:
-        if gear.get(slot) is not None:
-            continue  # only fill EMPTY slots
-        if slot == 'secondary' and _two_handed:
-            continue
-        best = None  # (score, cnt, name, item)
-        for cand in by_slot.get(slot, []):
+    for slot in empty_slots:
+        for _sc, _cnt, _nm, cand in ranked.get(slot, ()):
             if used.get(id(cand), 0) >= owned_qty.get(id(cand), 1):
-                continue  # all owned copies already worn
-            sc = _is_neutral_beneficial(cand)
-            if sc is None:
                 continue
-            key = (sc[0], sc[1], getattr(cand, 'name', '') or '')
-            if best is None or key > best[:3]:
-                best = (sc[0], sc[1], getattr(cand, 'name', '') or '', cand)
-        if best is not None:
-            gear[slot] = best[3]
-            used[id(best[3])] = used.get(id(best[3]), 0) + 1
-            filled.append(f"{slot}:{best[2]}")
+            gear[slot] = cand
+            used[id(cand)] = used.get(id(cand), 0) + 1
+            filled.append(f"{slot}:{_nm}")
+            break
     if filled:
         log(f"  [ct-exact] dummy-fill empty slots {filled}", session_uuid)
     return gear
@@ -1231,11 +1261,12 @@ def _solve_node(n, kids, cum, character, session_data, global_settings, tq,
                         if _memo_key is not None:
                             leaf_memo[_memo_key] = gear
                     else:
+                        _pc = leaf_memo.get('__pool_cache__') if leaf_memo is not None else None
                         gear = _leaf_opt(
                             act, character, tgt, skill=node_skill,
                             location=loc or act_loc, pets=_pets, consumables=_cons,
                             input_item=_ct_input_obj, base_stats=_pin_overlay or None,
-                            fast=_fast)
+                            fast=_fast, pool_cache=_pc)
                         if gear:
                             gear = _dominance_swap_gear(
                                 gear, node_skill, loc or act_loc, character, log, session_uuid,
@@ -1264,28 +1295,21 @@ def _solve_node(n, kids, cum, character, session_data, global_settings, tq,
                 # Reusable single-service solve: solve the gear B&B for ONE
                 # (service, location) with its own pinned-slot overlay. Used
                 # once per node normally, or once per Phase-1 frontier survivor.
-                def _solve_recipe_once(_svc_obj, _rl):
+                def _solve_recipe_once(_svc_obj, _rl, init_best_r=None):
                     ov, pc, pcm, pp, ppm = _pinned_overlay_and_meta(
                         n, node_skill, _rl, character, session_data, log, session_uuid,
                         use_pet_ability=global_settings.get('use_pet_ability', True))
                     _c = [] if pc is not None else _cons
                     _p = [] if pp is not None else _pets
+                    _rk = None
                     # Per-run recipe-node solve memo (mirrors the gather-leaf memo
                     # above). exact_craft_steps_optimize's gearset is a pure
                     # function of (recipe, skill, service, location, use_fine,
                     # apply_quality, target_quality-when-applied, m0, recipe_level,
-                    # level_bonus_qo) given the run-constant character + pools, so
-                    # the SAME recipe solved again this run (another route trial,
-                    # variant, or parent context) reuses the first result instead
-                    # of re-running the expensive gear B&B — e.g. a pine plank that
-                    # today re-solves ~15x/run. Only UNPINNED solves are memoized
-                    # (a pinned consumable/pet makes the solve node-specific) — the
-                    # same guard the gather-leaf memo uses. Stored in a nested dict
-                    # under a STRING key so the tuple-keyed
-                    # gather_scope_keys_from_leaf_memo never mis-reads these recipe
-                    # tuples as gather leaves. Exact: equivalence-gated by
-                    # tests/test_fastest_craft_frontier_cache_equivalence.py.
-                    _rk = None
+                    # level_bonus_qo) given the run-constant character + pools.
+                    # Only UNPINNED solves are memoized (a pinned consumable/pet
+                    # makes the solve node-specific). Stored under a string key so
+                    # gather_scope_keys_from_leaf_memo ignores it.
                     if leaf_memo is not None and not ov and pc is None and pp is None:
                         _svc_id = (getattr(_svc_obj, 'id', None)
                                    or getattr(_svc_obj, 'name', None) or 'none')
@@ -1299,6 +1323,7 @@ def _solve_node(n, kids, cum, character, session_data, global_settings, tq,
                             log(f"  [ct-exact] recipe-memo HIT {item} recipe:{uid} "
                                 f"@ {_rl} fine={bool(use_fine)} q={tq}", session_uuid)
                             return _hit
+                    _pc = leaf_memo.get('__pool_cache__') if leaf_memo is not None else None
                     g = exact_craft_steps_optimize(
                         r, character, skill=r.skill, location=_rl,
                         output_qty=r.quantity or 1, if_bonus=0.0, m0=m0,
@@ -1310,7 +1335,10 @@ def _solve_node(n, kids, cum, character, session_data, global_settings, tq,
                         tool_frontier_cache=(leaf_memo.setdefault('__tool_frontier_memo__', {})
                                              if leaf_memo is not None else None),
                         mitm_cache=(leaf_memo.setdefault('__craft_mitm_memo__', {})
-                                    if leaf_memo is not None else None))
+                                    if leaf_memo is not None else None),
+                        pool_cache=_pc, init_best_r=init_best_r)
+                    if g is None and init_best_r is not None:
+                        return (None, None, None)
                     if g:
                         # Pass the pinned service's keyword requirements (e.g.
                         # 'diving gear': 3) so the dominance sweep can't swap out
@@ -1354,23 +1382,32 @@ def _solve_node(n, kids, cum, character, session_data, global_settings, tq,
                         _survivors = []
 
                 if _survivors:
-                    _best = None  # (steps, gear, sid, loc_name, svc_obj, pcm, ppm)
-                    for _sv in _survivors:
+                    _indexed = list(enumerate(_survivors))
+                    _win_map = leaf_memo.setdefault('__last_win_svc__', {}) if leaf_memo is not None else None
+                    _win_key = (node_skill, bool(apply_q))
+                    _last_win = _win_map.get(_win_key) if _win_map is not None else None
+                    if _last_win is not None and len(_indexed) > 1:
+                        _ordered = [pair for pair in _indexed if pair[1].get('service_id') == _last_win]
+                        if _ordered:
+                            _ordered.extend(pair for pair in _indexed if pair[1].get('service_id') != _last_win)
+                            _indexed = _ordered
+                    _best = None  # (steps, orig_idx, gear, sid, loc_name, svc_obj, pcm, ppm)
+                    for _orig_idx, _sv in _indexed:
                         _svc_obj = _sv.get('service')
                         _sid = _sv.get('service_id')
                         _loc_name = _sv.get('location')
                         # Solve EACH survivor's gear at ITS OWN location, not the
-                        # node's pre-resolved `loc`. On a tail-quality root re-solve
-                        # the node's selected_location_id is already the base cell's
-                        # location (e.g. Vastalume), and using it here scored every
-                        # candidate service there — so a service at a different
-                        # location (Saw-in-half mill @ Halfling Campgrounds) was
-                        # evaluated at the wrong place and a location-conditional
-                        # ring (Fingersaw's +2% DR, GDTE-only) could never win. Use
-                        # the survivor's own location so each service is judged where
-                        # it actually runs.
+                        # node's pre-resolved `loc` (e.g. a tail-quality root
+                        # re-solve where selected_location_id is already the base
+                        # cell's location), so location-conditional gear is judged
+                        # where the service actually runs.
                         _rl = _loc_name if _loc_name is not None else getattr(_svc_obj, 'location', None)
-                        _g, _pcm, _ppm = _solve_recipe_once(_svc_obj, _rl)
+                        _init_r = ((1.0 / _best[0]) * (1.0 - 1e-6)
+                                   if (_best is not None and _best[0] is not None and _best[0] > 0)
+                                   else None)
+                        _g, _pcm, _ppm = _solve_recipe_once(_svc_obj, _rl, init_best_r=_init_r)
+                        if _g is None and _init_r is not None:
+                            continue
                         # Score this survivor by the node's REAL cumulative steps,
                         # with the service pinned so the metric folds in its stats.
                         n['selected_service_id'] = _sid
@@ -1384,10 +1421,15 @@ def _solve_node(n, kids, cum, character, session_data, global_settings, tq,
                                 _get_gear_stats, _spa, quality_prob_for, RECIPES_BY_NAME)
                         except Exception:
                             _steps = None
-                        if _best is None or (_steps is not None
-                                             and (_best[0] is None or _steps < _best[0])):
-                            _best = (_steps, _g, _sid, _loc_name, _svc_obj, _pcm, _ppm)
-                    _b_steps, gear, _b_sid, _b_loc, _svc, _pin_cons_meta, _pin_pet_meta = _best
+                        if _best is None or (_steps is not None and (
+                            _best[0] is None
+                            or _steps < _best[0]
+                            or (_steps == _best[0] and _orig_idx < _best[1])
+                        )):
+                            _best = (_steps, _orig_idx, _g, _sid, _loc_name, _svc_obj, _pcm, _ppm)
+                    _b_steps, _b_idx, gear, _b_sid, _b_loc, _svc, _pin_cons_meta, _pin_pet_meta = _best
+                    if _win_map is not None and _b_sid is not None:
+                        _win_map[_win_key] = _b_sid
                     n['selected_service_id'] = _b_sid
                     n['selected_location_id'] = _b_loc
                     # Winner's OWN location (not the node's base `loc`) for any
@@ -1432,7 +1474,8 @@ def _solve_node(n, kids, cum, character, session_data, global_settings, tq,
             try:
                 _fill_loc = _resolve_alt_location(n.get('selected_location_id'), [None])
                 _fill_empty_slots_global(gear, node_skill, _fill_loc, character,
-                                         log, session_uuid, hidden_items=hidden_items)
+                                         log, session_uuid, hidden_items=hidden_items,
+                                         leaf_memo=leaf_memo)
             except Exception as _fill_err:  # noqa: BLE001
                 log(f"  [ct-exact] node {nid} dummy-fill failed: {_fill_err!r}",
                     session_uuid)
@@ -1751,7 +1794,7 @@ def _resolve_best_routes_exact(nodes, global_settings, session_data, character,
         best_cand = None
         for cand in cands:
             try:
-                trial = on_source_change(copy.deepcopy(nodes), bid, cand,
+                trial = on_source_change(_clone_nodes(nodes), bid, cand,
                                          game_data, session_data, spoiler)
             except Exception as e:  # noqa: BLE001
                 log(f"  [ct-exact-route] on_source_change failed {bid} "
@@ -1879,6 +1922,9 @@ def _exact_solve_context(session_uuid, global_settings, session_data, ui_config,
     ctx = (helpers, character, game_data, pets_pool, consumables_pool, hidden_items)
     if _ctx_key is not None:
         leaf_memo['__exact_ctx__'][_ctx_key] = ctx
+        if '__pool_cache__' not in leaf_memo or leaf_memo['__pool_cache__'].character is not character:
+            from util.exact_gearset_optimizer import ExactPoolCache
+            leaf_memo['__pool_cache__'] = ExactPoolCache(character)
     return ctx
 
 
