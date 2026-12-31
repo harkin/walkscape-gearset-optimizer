@@ -128,24 +128,38 @@ def _sum_key(ncoord, tails):
     return lambda dt: math.fsum(pick(dt))
 
 
-def _unrolled_scan(ncoord, tails=()):
-    """dominated(blocks, sdt): whether some dt in `blocks` (a list of
-    [bmax, [dt, ...]]) dominates sdt. Generated once per shape so the
-    comparisons are unrolled: several times faster in CPython than a loop or
-    map() over the coordinates."""
-    key = ("scan", ncoord, tails)
+def _unrolled_scan(ncoord, tails=(), cap_coord=-1):
+    """dominated(blocks, sdt) [or dominated(blocks, sdt, stb, snf) when
+    cap_coord >= 0]: whether some entry in `blocks` dominates sdt. Generated
+    once per shape so the comparisons are unrolled: several times faster in
+    CPython than a loop or map() over the coordinates."""
+    key = ("scan", ncoord, tails, cap_coord)
     fn = _SCANS.get(key)
     if fn is None:
         quick, full = _dominance_src(ncoord, tails)
-        src = ("def dominated(blocks, sdt):\n"
-               f"    ({''.join(f's{j}, ' for j in range(ncoord + _tail_len(tails)))}) = sdt\n"
-               "    for k, bdts in blocks:\n"
-               f"        if not ({quick}):\n"
-               "            continue\n"
-               "        for k in bdts:\n"
-               f"            if {full}:\n"
-               "                return True\n"
-               "    return False\n")
+        if cap_coord < 0:
+            src = ("def dominated(blocks, sdt):\n"
+                   f"    ({''.join(f's{j}, ' for j in range(ncoord + _tail_len(tails)))}) = sdt\n"
+                   "    for k, bdts in blocks:\n"
+                   f"        if not ({quick}):\n"
+                   "            continue\n"
+                   "        for k in bdts:\n"
+                   f"            if {full}:\n"
+                   "                return True\n"
+                   "    return False\n")
+        else:
+            eq_other = " and ".join(f"k[{j}] == s{j}" for j in range(ncoord) if j != cap_coord) or "True"
+            src = ("def dominated(blocks, sdt, stb, snf):\n"
+                   f"    ({''.join(f's{j}, ' for j in range(ncoord + _tail_len(tails)))}) = sdt\n"
+                   "    for k, bdts in blocks:\n"
+                   f"        if not ({quick}):\n"
+                   "            continue\n"
+                   "        for k, ktb, knf in bdts:\n"
+                   f"            if {full}:\n"
+                   f"                if {eq_other} and (ktb < stb or (ktb == stb and knf < snf)):\n"
+                   "                    continue\n"
+                   "                return True\n"
+                   "    return False\n")
         ns = {}
         exec(src, ns)
         fn = _SCANS[key] = ns["dominated"]
@@ -166,13 +180,19 @@ def _unrolled_pair_dom(ncoord, tails=()):
     return fn
 
 
-def _unrolled_pool_scan(ncoord, K, tails=()):
+def _unrolled_pool_scan(ncoord, K, tails=(), cap_coord=-1):
     """dominated(s, lst, lo): whether a tool-bundle state in `lst` dominates s
     (the rule _dom in pool_frontier states), scanning `lst` in order and stopping
     at the first state whose dt_sum is below `lo`. Unrolled like _unrolled_scan."""
-    key = ("pool", ncoord, K, tails)
+    key = ("pool", ncoord, K, tails, cap_coord)
     fn = _SCANS.get(key)
     if fn is None:
+        if cap_coord < 0:
+            tie_guard = "            if st[6] < stb and k == sdt:\n                continue\n"
+        else:
+            eq_other = " and ".join(f"k[{j}] == s{j}" for j in range(ncoord) if j != cap_coord) or "True"
+            tie_guard = (f"            if {eq_other} and (st[6] < stb or (st[6] == stb and st[2] > ssz)):\n"
+                         "                continue\n")
         src = ("def dominated(s, lst, lo):\n"
                "    sdt = s[0]; sban = s[1]; ssz = s[2]; stb = s[6]\n"
                f"    ({''.join(f's{j}, ' for j in range(ncoord + _tail_len(tails)))}) = sdt\n"
@@ -184,8 +204,7 @@ def _unrolled_pool_scan(ncoord, K, tails=()):
                "            continue\n"
                "        k = st[0]\n"
                f"        if {_dominance_src(ncoord, tails)[1]}:\n"
-               "            if st[6] < stb and k == sdt:\n"
-               "                continue\n"
+               f"{tie_guard}"
                "            return True\n"
                "    return False\n")
         ns = {"K": K}
@@ -249,34 +268,81 @@ st = stp / (1.0 + (1.0 if B > 1.0 else B))
 """
 
 
-def inline_objective(axes, body, consts):
+def inline_objective(axes, body, consts, *, num_axes=(), num_body=None, ub_num_body=None):
     """Build a _combine_objective result from `body`, statements that set `r`
     from variables named after the axes plus `consts`, with every function call
-    the generic version makes per score written out inline."""
+    the generic version makes per score written out inline.
+
+    When `num_body` is provided, `num_body` computes `num` from `num_axes`,
+    `body` computes `st` from the remaining axes, and `r = num / st`. `block_ub`
+    records `blk_st_min = st` so `scan_hits` can reject items whose numerator
+    alone cannot beat `thresh * blk_st_min` before evaluating `st`. `ub_num_body`
+    overrides `num_body` for `pair_ub` and `block_ub` (e.g. clamping non-monotone
+    quality probability at its peak)."""
     names = tuple(sorted(consts))
-    key = (axes, body, names)
+    num_axes = tuple(num_axes)
+    key = (axes, body, names, num_axes, num_body, ub_num_body)
     make = _OBJECTIVES.get(key)
     if make is None:
-        def block(pad, expr):
-            lines = [f"{a} = {expr.format(j=j, a=a)}" for j, a in enumerate(axes)]
-            return "".join(" " * pad + ln + "\n" for ln in lines + body.strip().split("\n"))
+        split = num_body is not None
+        num_set = set(num_axes) if split else ()
+        num_pairs = [(j, a) for j, a in enumerate(axes) if a in num_set]
+        den_pairs = [(j, a) for j, a in enumerate(axes) if a not in num_set]
+        ub_nb = ub_num_body if ub_num_body is not None else num_body
+
+        def part(pad, expr, pairs, code):
+            lines = [f"{a} = {expr.format(j=j, a=a)}" for j, a in pairs]
+            return "".join(" " * pad + ln + "\n" for ln in lines + code.strip().split("\n"))
+
+        def eval_body(pad, expr, is_ub):
+            if not split:
+                return part(pad, expr, den_pairs, body)
+            return (part(pad, expr, num_pairs, ub_nb if is_ub else num_body)
+                    + part(pad, expr, den_pairs, body))
+
+        ret_expr = "num / st" if split else "r"
+        if split:
+            scan_setup = (
+                "            t_lo = thresh * (1.0 - 1e-12) if thresh > 0.0 else thresh\n"
+                "            num_cut = t_lo * blk_st_min if (thresh > 0.0 and blk_st_min > 0.0) else -1.0\n"
+            )
+            scan_inner = (
+                part(16, "g_{a} + b[{j}]", num_pairs, num_body)
+                + "                if num < num_cut:\n                    continue\n"
+                + part(16, "g_{a} + b[{j}]", den_pairs, body)
+                + "                if num >= t_lo * st:\n                    r = num / st\n"
+                + "                    if r >= thresh:\n"
+                + "                        if hits is None:\n                            hits = [(x, r)]\n"
+                + "                        else:\n                            hits.append((x, r))\n"
+            )
+        else:
+            scan_setup = ""
+            scan_inner = (
+                part(16, "g_{a} + b[{j}]", den_pairs, body)
+                + "                if r >= thresh:\n"
+                + "                    if hits is None:\n                        hits = [(x, r)]\n"
+                + "                    else:\n                        hits.append((x, r))\n"
+            )
         src = (f"def make({', '.join(names + ('s0v',))}):\n"
                + "".join(f"    s_{a} = s0v[{j}]\n" for j, a in enumerate(axes))
-               + "    def pair_ub(a, b):\n" + block(8, "s_{a} + a[{j}] + b[{j}]")
-               + "        return r\n"
+               + "    def pair_ub(a, b):\n" + eval_body(8, "s_{a} + a[{j}] + b[{j}]", True)
+               + f"        return {ret_expr}\n"
                + "    def gear(gv):\n"
                + "".join(f"        g_{a} = s_{a} + gv[{j}]\n" for j, a in enumerate(axes))
-               + "        def block_ub(b):\n" + block(12, "g_{a} + b[{j}]")
-               + "            return r\n"
+               + ("        blk_st_min = 0.0\n" if split else "")
+               + "        def block_ub(b):\n"
+               + ("            nonlocal blk_st_min\n" if split else "")
+               + eval_body(12, "g_{a} + b[{j}]", True)
+               + ("            blk_st_min = st\n" if split else "")
+               + f"            return {ret_expr}\n"
                + "        def scores(avs):\n            out = []\n            for b in avs:\n"
-               + block(16, "g_{a} + b[{j}]")
-               + "                out.append(r)\n            return out\n"
+               + eval_body(16, "g_{a} + b[{j}]", False)
+               + f"                out.append({ret_expr})\n            return out\n"
                + "        def scan_hits(items, thresh):\n            hits = None\n"
+               + scan_setup
                + "            for x in items:\n                b = x[0]\n"
-               + block(16, "g_{a} + b[{j}]")
-               + "                if r >= thresh:\n                    if hits is None:\n"
-               + "                        hits = [(x, r)]\n                    else:\n"
-               + "                        hits.append((x, r))\n            return hits\n"
+               + scan_inner
+               + "            return hits\n"
                + "        scores._scan_hits = scan_hits\n"
                + "        return block_ub, scores\n    return pair_ub, gear\n")
         ns = {"ceil": math.ceil, "STEP_NOISE": STEP_NOISE}
@@ -471,6 +537,8 @@ class ExactGearsetOptimizer:
     _fixed_stats = ({}, None)
     _tool_set_counts = {}
     _share_caps = False
+    _SHARE_MITM_CAPS = False
+    _init_best_r = None
 
     # Safety valve: hard cap on B&B nodes per activity. Best-first ordering finds
     # a near-optimal incumbent fast, so past this budget we keep that incumbent
@@ -1142,8 +1210,11 @@ class ExactGearsetOptimizer:
             hv[ax] = cap - fa - la
         return hv
 
+    def _cap_coord(self, max_axes, tails):
+        return max_axes.index(self.CAP_AXIS) if (self._share_caps and not tails and self.CAP_AXIS in max_axes) else -1
+
     @staticmethod
-    def _sfs_prune_tuples(items, tails=()):
+    def _sfs_prune_tuples(items, tails=(), cap_coord=-1):
         """Pareto prune of tuples whose indices 0, 3 and 4 are (dt, comp, tb),
         where higher is better on every coordinate of `dt` (see _dominance_src
         for its last _tail_len(tails) entries). Of states with equal
@@ -1153,7 +1224,9 @@ class ExactGearsetOptimizer:
         states it dominates (fsum rounds correctly, so it is monotone), so each
         state is only checked against those already kept. Kept states are
         grouped in blocks of 64 with a running maximum, so most blocks are
-        skipped without a scan."""
+        skipped without a scan. When `cap_coord >= 0` (uncapped CAP_AXIS shared
+        across recipes), a state with strictly higher CAP_AXIS cannot prune a
+        state equal on all other coordinates that has a better `(tb, -len(comp))`."""
         if len(items) <= 1:
             return items
         by_dt = {}
@@ -1169,88 +1242,37 @@ class ExactGearsetOptimizer:
         _dt_sum = _sum_key(ncoord, tails)
         uniq.sort(key=lambda s: (_dt_sum(s[0]), s[0]), reverse=True)
 
-        dominated = _unrolled_scan(ncoord, tails)
+        dominated = _unrolled_scan(ncoord, tails, cap_coord)
         kept = []
         blocks = []
-        for s in uniq:
-            sdt = s[0]
-            if dominated(blocks, sdt):
-                continue
-            kept.append(s)
-            if blocks and len(blocks[-1][1]) < 64:
-                blk = blocks[-1]
-                blk[0] = tuple(map(max, blk[0], sdt))
-                blk[1].append(sdt)
-            else:
-                blocks.append([sdt, [sdt]])
+        if cap_coord < 0:
+            for s in uniq:
+                sdt = s[0]
+                if dominated(blocks, sdt):
+                    continue
+                kept.append(s)
+                if blocks and len(blocks[-1][1]) < 64:
+                    blk = blocks[-1]
+                    blk[0] = tuple(map(max, blk[0], sdt))
+                    blk[1].append(sdt)
+                else:
+                    blocks.append([sdt, [sdt]])
+        else:
+            for s in uniq:
+                sdt = s[0]
+                stb = s[4]
+                snf = -len(s[3])
+                if dominated(blocks, sdt, stb, snf):
+                    continue
+                kept.append(s)
+                entry = (sdt, stb, snf)
+                if blocks and len(blocks[-1][1]) < 64:
+                    blk = blocks[-1]
+                    blk[0] = tuple(map(max, blk[0], sdt))
+                    blk[1].append(entry)
+                else:
+                    blocks.append([sdt, [entry]])
         return kept
-
-    @staticmethod
-    def _build_kd_blocks(items, max_idxs, min_idxs, has_reqs, n_reqs, leaf_size=32):
-        """Partition combine-side frontier items into tight spatial KD-blocks of
-        size <= `leaf_size` with per-block axis bounding boxes and keyword maxima.
-        Each item is (v_tup, kw_tup, nfill, tb, comp, ub)."""
-        if not items:
-            return []
-        nax = len(items[0][0])
-        all_idxs = tuple(max_idxs) + tuple(min_idxs)
-        leaves = []
-
-        def _split(sub):
-            if len(sub) <= leaf_size:
-                leaves.append(sub)
-                return
-            best_ax = -1
-            best_spread = 0.0
-            for ax in all_idxs:
-                lo = hi = sub[0][0][ax]
-                for x in sub:
-                    v = x[0][ax]
-                    if v < lo:
-                        lo = v
-                    elif v > hi:
-                        hi = v
-                sp = hi - lo
-                if sp > 1e-12:
-                    norm = sp / (abs(hi) + abs(lo) + 1e-9)
-                    if norm > best_spread:
-                        best_spread = norm
-                        best_ax = ax
-            if best_ax < 0:
-                leaves.append(sub)
-                return
-            sub.sort(key=lambda x: x[0][best_ax])
-            mid = len(sub) // 2
-            _split(sub[:mid])
-            _split(sub[mid:])
-
-        _split(list(items))
-
-        blocks = []
-        for sub in leaves:
-            box = [0.0] * nax
-            for ax in max_idxs:
-                mx = sub[0][0][ax]
-                for x in sub:
-                    v = x[0][ax]
-                    if v > mx:
-                        mx = v
-                box[ax] = mx
-            for ax in min_idxs:
-                mn = sub[0][0][ax]
-                for x in sub:
-                    v = x[0][ax]
-                    if v < mn:
-                        mn = v
-                box[ax] = mn
-            if has_reqs:
-                bkw = tuple(max(x[1][r] for x in sub) for r in range(n_reqs))
-            else:
-                bkw = ()
-            max_ub = max(x[5] for x in sub)
-            blocks.append((max_ub, tuple(box), bkw, sub))
-        blocks.sort(key=lambda b: b[0], reverse=True)
-        return [(b[1], b[2], b[3]) for b in blocks]
 
     def _group_collapse(self, slot_defs, metas=(), reqs=None, headroom=None, min_req=None):
         """Collapse a set of slots into their Pareto frontier of partial
@@ -1369,8 +1391,10 @@ class ExactGearsetOptimizer:
         def _make_dt(vt, kwt):
             return _dt_fn(vt, kwt, cur_caps)
 
+        _cap_coord = self._cap_coord(max_axes, tails)
+
         def _prune_sfs(sts):
-            return self._sfs_prune_tuples(sts, tails)
+            return self._sfs_prune_tuples(sts, tails, _cap_coord)
 
         # States are (dt, vt, kwt, comp, tb, used, mask).
         def _prune_grouped(sts):
@@ -1781,16 +1805,10 @@ class ExactGearsetOptimizer:
             return block_ub, scores
         return pair_ub, gear
 
-    def _combine_best(self, FG, FA, reqs, X0, S0, kappa, WE_level, base_stats):
-        """Best FG x FA pair by score, then higher tb, then fewer pieces.
-
-        Each side is sorted by an upper bound against the other side's bounding
-        box; the accessories are split into KD blocks so whole blocks are skipped
-        once their bound falls below the incumbent. Exact when the objective is
-        monotone in MAX_AXES / MIN_AXES (see _combine_objective)."""
+    def _prepare_combine(self, FG, FA, reqs):
+        """Extract and requirement-filter (FG, FA) plus their axis bounding boxes."""
         AXES = self.AXES
         nax = len(AXES)
-        s0v = tuple(float(base_stats.get(a, 0.)) for a in AXES)
         max_idxs = tuple(AXES.index(a) for a in self.MAX_AXES)
         min_idxs = tuple(AXES.index(a) for a in self.MIN_AXES)
         rk = tuple(reqs)
@@ -1817,18 +1835,17 @@ class ExactGearsetOptimizer:
         FGv = _extract(FG)
         FAv = _extract(FA)
         if not FGv or not FAv:
-            return float("-inf"), None, None
+            return None
 
-        # Drop states that can't meet a requirement even with the other side's best supply.
         if has_reqs:
             max_kwA = tuple(max(x[1][j] for x in FAv) for j in rng_rk)
             FGv = [x for x in FGv if all(x[1][j] + max_kwA[j] >= req_caps[j] for j in rng_rk)]
             if not FGv:
-                return float("-inf"), None, None
+                return None
             max_kwG = tuple(max(x[1][j] for x in FGv) for j in rng_rk)
             FAv = [x for x in FAv if all(x[1][j] + max_kwG[j] >= req_caps[j] for j in rng_rk)]
             if not FAv:
-                return float("-inf"), None, None
+                return None
 
         boxA = [0.0] * nax
         boxG = [0.0] * nax
@@ -1838,28 +1855,168 @@ class ExactGearsetOptimizer:
         for j in min_idxs:
             boxA[j] = min(x[0][j] for x in FAv)
             boxG[j] = min(x[0][j] for x in FGv)
+        return (FGv, FAv, boxA, boxG)
+
+    @staticmethod
+    def _build_kd_tree(items, max_idxs, min_idxs, has_reqs, n_reqs, leaf_size=12, super_size=96):
+        """Build a 2-level KD-block hierarchy: super-blocks (<= super_size)
+        containing tight leaf blocks (<= leaf_size), each with its axis bounding
+        box and keyword maxima."""
+        if not items:
+            return []
+        nax = len(items[0][0])
+        all_idxs = tuple(max_idxs) + tuple(min_idxs)
+
+        def _box_kw(sub):
+            box = [0.0] * nax
+            for ax in max_idxs:
+                mx = sub[0][0][ax]
+                for x in sub:
+                    v = x[0][ax]
+                    if v > mx:
+                        mx = v
+                box[ax] = mx
+            for ax in min_idxs:
+                mn = sub[0][0][ax]
+                for x in sub:
+                    v = x[0][ax]
+                    if v < mn:
+                        mn = v
+                box[ax] = mn
+            if has_reqs:
+                kw = [0] * n_reqs
+                for j in range(n_reqs):
+                    mx = sub[0][1][j]
+                    for x in sub:
+                        v = x[1][j]
+                        if v > mx:
+                            mx = v
+                    kw[j] = mx
+                kw_t = tuple(kw)
+            else:
+                kw_t = ()
+            return tuple(box), kw_t
+
+        def _split(sub, cap, out):
+            if len(sub) <= cap:
+                out.append(sub)
+                return
+            best_ax = -1
+            best_spread = 0.0
+            for ax in all_idxs:
+                lo = hi = sub[0][0][ax]
+                for x in sub:
+                    v = x[0][ax]
+                    if v < lo:
+                        lo = v
+                    elif v > hi:
+                        hi = v
+                sp = hi - lo
+                if sp > 1e-12:
+                    norm = sp / (abs(hi) + abs(lo) + 1e-9)
+                    if norm > best_spread:
+                        best_spread = norm
+                        best_ax = ax
+            if best_ax < 0:
+                out.append(sub)
+                return
+            sub.sort(key=lambda x: x[0][best_ax])
+            mid = len(sub) // 2
+            _split(sub[:mid], cap, out)
+            _split(sub[mid:], cap, out)
+
+        supers = []
+        _split(list(items), super_size, supers)
+        tree = []
+        for s_sub in supers:
+            s_box, s_kw = _box_kw(s_sub)
+            leaves = []
+            _split(s_sub, leaf_size, leaves)
+            leaf_tuples = []
+            for l_sub in leaves:
+                l_box, l_kw = _box_kw(l_sub)
+                leaf_tuples.append((l_box, l_kw, l_sub, [x[0] for x in l_sub]))
+            tree.append((s_box, s_kw, leaf_tuples))
+        return tree
+
+    def _combine_best(self, FG, FA, reqs, X0, S0, kappa, WE_level, base_stats):
+        """Best FG x FA pair by score, then higher tb, then fewer pieces.
+
+        Each side is sorted by an upper bound against the other side's bounding
+        box; the accessories are split into KD blocks so whole blocks are skipped
+        once their bound falls below the incumbent. Exact when the objective is
+        monotone in MAX_AXES / MIN_AXES (see _combine_objective)."""
+        AXES = self.AXES
+        nax = len(AXES)
+        s0v = tuple(float(base_stats.get(a, 0.)) for a in AXES)
+        max_idxs = tuple(AXES.index(a) for a in self.MAX_AXES)
+        min_idxs = tuple(AXES.index(a) for a in self.MIN_AXES)
+        rk = tuple(reqs)
+        nrk = len(rk)
+        req_caps = tuple(reqs[k] for k in rk)
+        has_reqs = nrk > 0
+        rng_rk = range(nrk)
+
+        _prep_arg = getattr(self, "_comb_prepared", None)
+        init_best_r = getattr(self, "_init_best_r", None)
+        prep = _prep_arg if _prep_arg is not None else self._prepare_combine(FG, FA, reqs)
+        if prep is None:
+            return float("-inf"), None, None
+        FGv, FAv, boxA, boxG = prep
 
         pair_ub, gear = self._combine_objective(s0v, X0, S0, kappa, WE_level)
-        FG_ub = [(*x, pair_ub(x[0], boxA)) for x in FGv]
-        FA_ub = [(*x, pair_ub(boxG, x[0])) for x in FAv]
+        _ninf = float("-inf")
+        if init_best_r is not None and init_best_r > _ninf:
+            eps_init = init_best_r / (1.0 + 1e-12) if init_best_r > 0 else init_best_r * (1.0 + 1e-12)
+            if pair_ub(boxG, boxA) < eps_init:
+                return _ninf, None, None
+            FG_ub = []
+            for x in FGv:
+                u = pair_ub(x[0], boxA)
+                if u >= eps_init:
+                    FG_ub.append((*x, u))
+            if not FG_ub:
+                return _ninf, None, None
+            FA_ub = []
+            for x in FAv:
+                u = pair_ub(boxG, x[0])
+                if u >= eps_init:
+                    FA_ub.append((*x, u))
+            if not FA_ub:
+                return _ninf, None, None
+            best_r = init_best_r
+        else:
+            FG_ub = [(*x, pair_ub(x[0], boxA)) for x in FGv]
+            FA_ub = [(*x, pair_ub(boxG, x[0])) for x in FAv]
+            best_r = _ninf
         FG_ub.sort(key=lambda x: x[5], reverse=True)
         FA_ub.sort(key=lambda x: x[5], reverse=True)
 
-        best_r = float("-inf"); best_tb = float("-inf"); best_nfill = float("-inf")
+        best_tb = _ninf; best_nfill = _ninf
         best_load = None; best_gv = None; best_av = None
+        req0 = req_caps[0] if nrk == 1 else 0
 
         def _take(gx, scored):
             nonlocal best_r, best_tb, best_nfill, best_load, best_gv, best_av
             gv, kG, nfG, tbG, cG, _ = gx
+            kG0 = kG[0] if nrk == 1 else 0
             for x, r in scored:
                 if not r >= best_r:
                     continue
-                if has_reqs:
+                if nrk == 1:
+                    if kG0 + x[1][0] < req0:
+                        continue
+                elif nrk:
                     kA = x[1]
-                    if any(kG[j] + kA[j] < req_caps[j] for j in rng_rk):
+                    ok = True
+                    for j in rng_rk:
+                        if kG[j] + kA[j] < req_caps[j]:
+                            ok = False
+                            break
+                    if not ok:
                         continue
                 tb = tbG + x[3]; nf = nfG + x[2]
-                if r > best_r or (tb, nf) > (best_tb, best_nfill):
+                if r > best_r or best_load is None or (tb, nf) > (best_tb, best_nfill):
                     best_r = r; best_tb = tb; best_nfill = nf
                     best_load = list(cG) + list(x[4]); best_gv = gv; best_av = x[0]
 
@@ -1869,35 +2026,65 @@ class ExactGearsetOptimizer:
         for gx in FG_ub[:16]:
             _take(gx, zip(seed, gear(gx[0])[1](seed_avs)))
 
-        if best_load is not None:
+        if best_r > _ninf:
             eps_r = best_r / (1.0 + 1e-12) if best_r > 0 else best_r * (1.0 + 1e-12)
             FG_ub = [x for x in FG_ub if x[5] >= eps_r]
             FA_ub = [x for x in FA_ub if x[5] >= eps_r]
+            if not FG_ub or not FA_ub:
+                if best_load is None:
+                    return _ninf, None, None
+                bsv = tuple(s0v[j] + best_gv[j] + best_av[j] for j in range(nax))
+                return best_r, best_load, dict(zip(AXES, bsv))
 
-        blocks = [(b_box, b_kw, b_items, [x[0] for x in b_items])
-                  for b_box, b_kw, b_items in self._build_kd_blocks(
-                      FA_ub, max_idxs, min_idxs, has_reqs, nrk, leaf_size=32)]
+        super_blocks = self._build_kd_tree(
+            FA_ub, max_idxs, min_idxs, has_reqs, nrk, leaf_size=16, super_size=96)
 
         for gx in FG_ub:
-            if best_load is not None and gx[5] * (1.0 + 1e-12) < best_r:
+            if best_r > _ninf and gx[5] * (1.0 + 1e-12) < best_r:
                 break
             kG = gx[1]
+            kG0 = kG[0] if nrk == 1 else 0
             block_ub, scores = gear(gx[0])
             scan_hits = getattr(scores, "_scan_hits", None)
-            for b_box, b_kw, b_items, b_avs in blocks:
-                if has_reqs and any(kG[j] + b_kw[j] < req_caps[j] for j in rng_rk):
+            for s_box, s_kw, s_leaves in super_blocks:
+                if has_reqs:
+                    if nrk == 1:
+                        if kG0 + s_kw[0] < req0:
+                            continue
+                    else:
+                        ok = True
+                        for j in rng_rk:
+                            if kG[j] + s_kw[j] < req_caps[j]:
+                                ok = False
+                                break
+                        if not ok:
+                            continue
+                if best_r > _ninf and block_ub(s_box) * (1.0 + 1e-12) < best_r:
                     continue
-                if best_load is not None and block_ub(b_box) * (1.0 + 1e-12) < best_r:
-                    continue
-                if scan_hits is None:
-                    _take(gx, zip(b_items, scores(b_avs)))
-                else:
-                    hits = scan_hits(b_items, best_r)
-                    if hits is not None:
-                        _take(gx, hits)
+                for b_box, b_kw, b_items, b_avs in s_leaves:
+                    if has_reqs:
+                        if nrk == 1:
+                            if kG0 + b_kw[0] < req0:
+                                continue
+                        else:
+                            ok = True
+                            for j in rng_rk:
+                                if kG[j] + b_kw[j] < req_caps[j]:
+                                    ok = False
+                                    break
+                            if not ok:
+                                continue
+                    if best_r > _ninf and block_ub(b_box) * (1.0 + 1e-12) < best_r:
+                        continue
+                    if scan_hits is None:
+                        _take(gx, zip(b_items, scores(b_avs)))
+                    else:
+                        hits = scan_hits(b_items, best_r)
+                        if hits is not None:
+                            _take(gx, hits)
 
         if best_load is None:
-            return float("-inf"), None, None
+            return _ninf, None, None
         bsv = tuple(s0v[j] + best_gv[j] + best_av[j] for j in range(nax))
         return best_r, best_load, dict(zip(AXES, bsv))
 
@@ -1952,7 +2139,7 @@ class ExactGearsetOptimizer:
                     nv = _vec_add(vT, vR)
                     append((_dt_fn(nv, z_kw, max_caps), nv, z_kw, cT + cR, tbT + tbR))
 
-        kept = self._sfs_prune_tuples(cand, tails)
+        kept = self._sfs_prune_tuples(cand, tails, self._cap_coord(max_axes, tails))
         return [
             {
                 "v": dict(zip(AXES, s[1])),
@@ -1968,12 +2155,14 @@ class ExactGearsetOptimizer:
     # ── public entry ─────────────────────────────────────────────────────────
     def optimize(self, activity, character, skill=None, location=None, base_stats=None,
                  pets=None, consumables=None, input_item=None, frontier_cache=None,
-                 tool_frontier_cache=None, mitm_cache=None, pool_cache=None):
+                 tool_frontier_cache=None, mitm_cache=None, pool_cache=None,
+                 init_best_r=None):
         """Return {slot: Item|None} for controlled slots, or None to fall back."""
         self.last_run_budget_exhausted = False
         self._frontier_cache = frontier_cache
         self._tool_frontier_cache = tool_frontier_cache
         self._mitm_cache = mitm_cache
+        self._init_best_r = init_best_r
         try:
             self._pool_cache = (pool_cache if pool_cache is not None and pool_cache.character is character
                                 else ExactPoolCache(character))
@@ -2218,27 +2407,50 @@ class ExactGearsetOptimizer:
                 and not getattr(self, "GREEDY_SEED_ONLY", False)
                 and not getattr(self, "_ESTIMATE_ONLY", False)):
             _base_pre = self._build_base_axis(base_stats, character, skill, location, input_item)
-            _mkey = (
-                self._frontier_key(character, skill, location, reqs, pets, consumables),
-                int(n_tools),
-                tuple(self.AXES), tuple(self.MAX_AXES), tuple(self.MIN_AXES),
-                round(float(kappa), 8), round(float(WE_level), 8),
-                tuple((a, round(float(_base_pre.get(a, 0.0)), 8)) for a in AXES),
-                _kwlr, _level_sig,
-                bool(self._one_time),
-            )
+            if getattr(self, "_SHARE_MITM_CAPS", False) and not self._factor_groups()[0]:
+                self._share_caps = True
+                _sat_pre = self._saturation_caps(kappa, _base_pre) or {}
+                _base_sig = tuple(
+                    (a, round(float(_base_pre.get(a, 0.0)), 8))
+                    for a in AXES if a != self.CAP_AXIS and _sat_pre.get(a) is not None
+                )
+                _mkey = (
+                    self._frontier_key(character, skill, location, reqs, pets, consumables),
+                    int(n_tools),
+                    tuple(self.AXES), tuple(self.MAX_AXES), tuple(self.MIN_AXES),
+                    _base_sig,
+                    _kwlr, _level_sig,
+                    bool(self._one_time),
+                    tuple(sorted(self._tool_set_counts.items())),
+                )
+            else:
+                _mkey = (
+                    self._frontier_key(character, skill, location, reqs, pets, consumables),
+                    int(n_tools),
+                    tuple(self.AXES), tuple(self.MAX_AXES), tuple(self.MIN_AXES),
+                    round(float(kappa), 8), round(float(WE_level), 8),
+                    tuple((a, round(float(_base_pre.get(a, 0.0)), 8)) for a in AXES),
+                    _kwlr, _level_sig,
+                    bool(self._one_time),
+                    tuple(sorted(self._tool_set_counts.items())),
+                )
             _mhit = _mcache.get(_mkey)
             if _mhit is not None:
-                _F1, _F2, _rs, _rm, _rp, _nt = _mhit
+                _F1, _F2, _rs, _rm, _rp, _nt, _prep = _mhit
                 self._last_opt_nodes = 0
                 if _F1 is None:
                     return None
-                _r, _load, _s = self._combine_best(_F1, _F2, reqs, X0, S0, kappa, WE_level, _base_pre)
-                # With no feasible pair, rebuild so the branch-and-bound
-                # fallback runs exactly as on a cache miss.
+                self._comb_prepared = _prep
+                try:
+                    _r, _load, _s = self._combine_best(
+                        _F1, _F2, reqs, X0, S0, kappa, WE_level, _base_pre)
+                finally:
+                    self._comb_prepared = None
                 if _load is not None:
                     self._solved_r = _r
                     return self._reconstruct_gearset(_load, _rs, _rm, _rp, _nt)
+                if self._init_best_r is not None:
+                    return None
 
         _pc = self._pool_cache
         owned_qty = _pc.owned_qty
@@ -2423,19 +2635,35 @@ class ExactGearsetOptimizer:
             # dt_sum descending; fsum rounds monotonically so a dominator's dt_sum
             # is never below the state it dominates.
             _covers = _unrolled_pair_dom(_ncoord, tails)
+            _cap_coord = self._cap_coord(_PMAXA, tails)
 
-            def _dom(k, s):
-                """k makes s redundant: at least as good on every dt coordinate
-                and, while s can still take tools, no larger and banning no
-                token s doesn't. Of equal dt, the higher tb survives."""
-                if s[2] < K and (k[2] > s[2] or (k[1] & ~s[1])):
-                    return False
-                kdt = k[0]; sdt = s[0]
-                if not _covers(kdt, sdt):
-                    return False
-                return not (k[6] < s[6] and kdt == sdt)
+            if _cap_coord < 0:
+                def _dom(k, s):
+                    """k makes s redundant: at least as good on every dt coordinate
+                    and, while s can still take tools, no larger and banning no
+                    token s doesn't. Of equal dt, the higher tb survives."""
+                    if s[2] < K and (k[2] > s[2] or (k[1] & ~s[1])):
+                        return False
+                    kdt = k[0]; sdt = s[0]
+                    if not _covers(kdt, sdt):
+                        return False
+                    return not (k[6] < s[6] and kdt == sdt)
+            else:
+                _other_coords = tuple(j for j in range(_ncoord) if j != _cap_coord)
 
-            _dominated = _unrolled_pool_scan(_ncoord, K, tails)
+                def _dom(k, s):
+                    if s[2] < K and (k[2] > s[2] or (k[1] & ~s[1])):
+                        return False
+                    kdt = k[0]; sdt = s[0]
+                    if not _covers(kdt, sdt):
+                        return False
+                    if (k[6] < s[6] or (k[6] == s[6] and k[2] > s[2])) and all(
+                        kdt[j] == sdt[j] for j in _other_coords
+                    ):
+                        return False
+                    return True
+
+            _dominated = _unrolled_pool_scan(_ncoord, K, tails, _cap_coord)
 
             def _drop_tail(lst, s):
                 thr = s[7]
@@ -2533,7 +2761,7 @@ class ExactGearsetOptimizer:
                                             **self._dominance_axes(_box)[3])
                 fr = [(_dt_fn(s[3], s[4], cur_caps), *s[1:]) for s in fr]
             final_tups = [(s[0], s[3], s[4], s[5], s[6]) for s in fr]
-            final_tups = self._sfs_prune_tuples(final_tups, tails)
+            final_tups = self._sfs_prune_tuples(final_tups, tails, _cap_coord)
 
             _merge_ms = (_pt.perf_counter() - _t0) * 1000.0
             if _peak > 50000:
@@ -2727,7 +2955,7 @@ class ExactGearsetOptimizer:
                     _max_sup += sum(_tks[:_nt_cap])
                 if _max_sup < _rneed:
                     if _mkey is not None:
-                        _mcache[_mkey] = (None, None, None, None, None, 0)
+                        _mcache[_mkey] = (None, None, None, None, None, 0, None)
                     return None
         _HV = self._compute_headroom(kappa, base, WE_level, _nontool_slot_lists, metas)
         if self.CAP_AXIS in _HV:
@@ -2815,18 +3043,33 @@ class ExactGearsetOptimizer:
             _fr_m = self._mitm_frontiers(slots, metas, reqs, kappa=kappa,
                                          WE_level=WE_level, base_stats=base,
                                          part=_mitm_part, joint=_joint)
+            _uncapped_bail = False
+            if _fr_m is None and self._share_caps and _fkey is None:
+                self._share_caps = False
+                _uncapped_bail = True
+                _fr_m = self._mitm_frontiers(slots, metas, reqs, kappa=kappa,
+                                             WE_level=WE_level, base_stats=base,
+                                             part=_mitm_part, joint=_joint)
             if _levels and _fr_m is None:
                 self._joint_failed = True
                 return None
             if _fr_m is not None:
                 _F1m, _FTm, _FRm, _F2m = _fr_m
-                if _mkey is not None:
-                    _mcache[_mkey] = (_F1m, _F2m, refs_single, refs_meta, refs_pool, n_tools)
-                r_m, load_m, _sm = self._combine_best(_F1m, _F2m, reqs, X0, S0, kappa, WE_level, base)
+                _prep_m = self._prepare_combine(_F1m, _F2m, reqs)
+                if _mkey is not None and not _uncapped_bail:
+                    _mcache[_mkey] = (_F1m, _F2m, refs_single, refs_meta, refs_pool, n_tools, _prep_m)
+                self._comb_prepared = _prep_m
+                try:
+                    r_m, load_m, _sm = self._combine_best(
+                        _F1m, _F2m, reqs, X0, S0, kappa, WE_level, base)
+                finally:
+                    self._comb_prepared = None
             else:
                 r_m, load_m, _sm = float("-inf"), None, None
             _tm = (_t.perf_counter() - _t0) * 1000.0
             _validate = getattr(self, "_MITM_VALIDATE", True)
+            if load_m is None and _fr_m is not None and self._init_best_r is not None:
+                return None
             if load_m is None:
                 # MITM bailed (combine product over cap, or no feasible combine).
                 # Fall back to the B&B ALWAYS — even in MITM-only mode — so these

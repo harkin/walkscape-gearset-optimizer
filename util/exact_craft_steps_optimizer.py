@@ -33,7 +33,10 @@ already computes exact steps/target — the driver uses that directly and this
 module is recipe-only.
 """
 
-from util.exact_gearset_optimizer import ExactGearsetOptimizer
+import math
+
+from util.exact_gearset_optimizer import ExactGearsetOptimizer, inline_objective
+from util.item_utils import STEP_NOISE
 
 # QUALITY_TIERS ordering must match ui/crafting_tree (Normal .. Eternal ascending).
 QUALITY_TIERS = ['Normal', 'Good', 'Great', 'Excellent', 'Perfect', 'Eternal']
@@ -174,6 +177,7 @@ class ExactCraftStepsOptimizer(ExactGearsetOptimizer):
         self.AXIS_MAP = axis_map
         self._MITM_ENABLED = True
         self._MITM_VALIDATE = False
+        self._SHARE_MITM_CAPS = True
 
     # ── quality helper ────────────────────────────────────────────────────
     def _qp(self, qo_axis):
@@ -230,63 +234,59 @@ class ExactCraftStepsOptimizer(ExactGearsetOptimizer):
         return caps
 
     def _combine_objective(self, s0v, X0, S0, kappa, WE_level):
-        AXES = self.AXES
-        iW = AXES.index("W"); iSa = AXES.index("S_add")
-        iSp = AXES.index("S_pct"); iB = AXES.index("B"); idr = AXES.index("dr")
-        has_nmc = "nmc" in AXES
-        inmc = AXES.index("nmc") if has_nmc else -1
-        has_qo = self._apply_quality and ("qo" in AXES)
-        iqo = AXES.index("qo") if has_qo else -1
-        oq_plus_if = self._oq_plus_if
-        mat0 = self._mat_per_output0
-        _qp = self._qp
-        qo_peak = self._qo_peak
-        qp_peak = _qp(qo_peak) if has_qo else 1.0
-        _sb = self._steps_fn(S0, kappa, WE_level)
-        s0W = s0v[iW]; s0Sa = s0v[iSa]; s0Sp = s0v[iSp]; s0B = s0v[iB]; s0dr = s0v[idr]
-        s0nmc = s0v[inmc] if has_nmc else 0.0
-        s0qo = s0v[iqo] if has_qo else 0.0
-
-        def _score(w, sa, sp, b, dr, nmc, qo, ub):
-            dr_c = 1.0 if dr > 1.0 else (0.0 if dr < 0.0 else dr)
-            if has_qo:
-                p = qp_peak if (ub and qo > qo_peak) else _qp(qo)
-                num = (1.0 + dr_c) * p
-            else:
-                num = 1.0 + dr_c
-            st = _sb(w, sa, sp, b) / oq_plus_if
-            if has_nmc:
-                nmc_c = 0.99 if nmc > 0.99 else (0.0 if nmc < 0.0 else nmc)
-                st += (1.0 - nmc_c) * mat0
-            return num / st
-
-        def pair_ub(a, b):
-            return _score(s0W + a[iW] + b[iW], s0Sa + a[iSa] + b[iSa],
-                          s0Sp + a[iSp] + b[iSp], s0B + a[iB] + b[iB],
-                          s0dr + a[idr] + b[idr],
-                          (s0nmc + a[inmc] + b[inmc]) if has_nmc else 0.0,
-                          (s0qo + a[iqo] + b[iqo]) if has_qo else 0.0, True)
-
-        def gear(gv):
-            gW = s0W + gv[iW]; gSa = s0Sa + gv[iSa]; gSp = s0Sp + gv[iSp]
-            gB = s0B + gv[iB]; gdr = s0dr + gv[idr]
-            gnmc = (s0nmc + gv[inmc]) if has_nmc else 0.0
-            gqo = (s0qo + gv[iqo]) if has_qo else 0.0
-
-            def block_ub(b):
-                return _score(gW + b[iW], gSa + b[iSa], gSp + b[iSp], gB + b[iB],
-                              gdr + b[idr],
-                              (gnmc + b[inmc]) if has_nmc else 0.0,
-                              (gqo + b[iqo]) if has_qo else 0.0, True)
-
-            def scores(avs):
-                return [_score(gW + av[iW], gSa + av[iSa], gSp + av[iSp], gB + av[iB],
-                               gdr + av[idr],
-                               (gnmc + av[inmc]) if has_nmc else 0.0,
-                               (gqo + av[iqo]) if has_qo else 0.0, False)
-                        for av in avs]
-            return block_ub, scores
-        return pair_ub, gear
+        has_nmc = "nmc" in self.AXES
+        has_qo = self._apply_quality and ("qo" in self.AXES)
+        num_axes = ("dr", "qo") if has_qo else ("dr",)
+        if has_qo:
+            num_body = (
+                "dr_c = 1.0 if dr > 1.0 else (0.0 if dr < 0.0 else dr)\n"
+                "p = _qp_get(qo)\n"
+                "if p is None:\n"
+                "    p = _qp(qo)\n"
+                "num = (1.0 + dr_c) * p\n"
+            )
+            ub_num_body = (
+                "dr_c = 1.0 if dr > 1.0 else (0.0 if dr < 0.0 else dr)\n"
+                "if qo > qo_peak:\n"
+                "    p = qp_peak\n"
+                "else:\n"
+                "    p = _qp_get(qo)\n"
+                "    if p is None:\n"
+                "        p = _qp(qo)\n"
+                "num = (1.0 + dr_c) * p\n"
+            )
+        else:
+            num_body = "num = 2.0 if dr > 1.0 else (1.0 if dr < 0.0 else 1.0 + dr)\n"
+            ub_num_body = None
+        den_body = (
+            "eff = WE_level + W\n"
+            "s0_e = s0_cap if eff >= kappa else S0 / (1.0 + eff)\n"
+            "stp = ceil(s0_e * (1.0 + S_pct) + S_add - STEP_NOISE)\n"
+            "if stp < step_floor:\n"
+            "    stp = step_floor\n"
+            "st = (stp / (1.0 + (1.0 if B > 1.0 else B))) * inv_oq\n"
+        )
+        consts = {
+            "S0": S0, "kappa": kappa, "WE_level": WE_level,
+            "s0_cap": S0 / (1.0 + kappa), "step_floor": self.STEP_FLOOR,
+            "inv_oq": 1.0 / self._oq_plus_if,
+        }
+        if has_nmc:
+            den_body += (
+                "nmc_c = 0.99 if nmc > 0.99 else (0.0 if nmc < 0.0 else nmc)\n"
+                "st += (1.0 - nmc_c) * mat0\n"
+            )
+            consts["mat0"] = self._mat_per_output0
+        if has_qo:
+            consts["_qp"] = self._qp
+            consts["_qp_get"] = self._qp_cache.get
+            consts["qo_peak"] = self._qo_peak
+            consts["qp_peak"] = self._qp(self._qo_peak)
+        make = inline_objective(
+            self.AXES, den_body, tuple(consts),
+            num_axes=num_axes, num_body=num_body, ub_num_body=ub_num_body,
+        )
+        return make(s0v=s0v, **consts)
 
 
 def exact_craft_steps_optimize(recipe, character, *, skill, location,
@@ -295,7 +295,8 @@ def exact_craft_steps_optimize(recipe, character, *, skill, location,
                                has_equipment_input, apply_quality,
                                pets=None, consumables=None, node_budget=None,
                                service=None, base_stats_extra=None, fast=False,
-                               tool_frontier_cache=None, mitm_cache=None):
+                               tool_frontier_cache=None, mitm_cache=None,
+                               pool_cache=None, init_best_r=None):
     """Return {slot: Item|None} for a recipe node (the exact steps-to-output
     gearset), or None on failure. The caller computes the authoritative
     total_steps_per_output by re-running the tree's own calculate_node_metrics
@@ -354,30 +355,28 @@ def exact_craft_steps_optimize(recipe, character, *, skill, location,
     result = opt.optimize(adapter, character, skill=skill, location=location,
                           base_stats=base_stats, pets=pets, consumables=consumables,
                           tool_frontier_cache=tool_frontier_cache,
-                          mitm_cache=mitm_cache)
-    _dt_ms = (_time.perf_counter() - _t0) * 1000.0
-    # Per-solve diagnostic (fc-preopt). ONE concise line per gear B&B solve —
-    # low volume (~16/item), greppable as [FC-BNB], and captured by the
-    # bug-report debug log like the engine's [EXACT]/[MITM-BAIL] prints. Shows
-    # where a slow/degenerate solve comes from: the owned-gear pool size, how
-    # far the exact prune/frontier shrinks the tool pool, the B&B node count vs
-    # its budget (budget_hit=True is the node-budget BAIL that produces a
-    # degenerate 0/None cell), and the wall time.
-    try:
-        _owned_gear = sum(1 for _it, _q in character.items.items()
-                          if _q and getattr(_it, "slot", None) is not None)
-    except Exception:
-        _owned_gear = -1
-    _loc = getattr(location, "name", None) or getattr(location, "id", None) or location
-    print(f"[FC-BNB] recipe={adapter.name!r} skill={skill} loc={_loc} "
-          f"q={target_quality} fine={bool(use_fine)} | owned_gear={_owned_gear} "
-          f"tool_in={getattr(opt, '_last_tool_pool_in', -1)} "
-          f"tool_pruned={getattr(opt, '_last_tool_pool_pruned', -1)} "
-          f"tool_frontier={getattr(opt, '_last_tool_frontier', -1)} "
-          f"tool_slots={getattr(opt, '_last_n_tools', -1)} | "
-          f"nodes={getattr(opt, '_last_opt_nodes', -1)} budget={opt.NODE_BUDGET} "
-          f"budget_hit={bool(getattr(opt, 'last_run_budget_exhausted', False))} "
-          f"greedy_seed={bool(getattr(opt, 'last_run_greedy_seed', False))} | "
-          f"qp_distinct={len(getattr(opt, '_qp_cache', {}))} | t={_dt_ms:.0f}ms | "
-          f"result={'None' if result is None else 'gearset'}")
+                          mitm_cache=mitm_cache, pool_cache=pool_cache,
+                          init_best_r=init_best_r)
+    # Per-solve diagnostic (fc-preopt), emitted when the node budget is
+    # exhausted or an unconstrained solve fails, greppable as [FC-BNB] and
+    # captured by the bug-report debug log like [EXACT]/[MITM-BAIL].
+    if getattr(opt, 'last_run_budget_exhausted', False) or (result is None and init_best_r is None):
+        _dt_ms = (_time.perf_counter() - _t0) * 1000.0
+        try:
+            _owned_gear = sum(1 for _it, _q in character.items.items()
+                              if _q and getattr(_it, "slot", None) is not None)
+        except Exception:
+            _owned_gear = -1
+        _loc = getattr(location, "name", None) or getattr(location, "id", None) or location
+        print(f"[FC-BNB] recipe={adapter.name!r} skill={skill} loc={_loc} "
+              f"q={target_quality} fine={bool(use_fine)} | owned_gear={_owned_gear} "
+              f"tool_in={getattr(opt, '_last_tool_pool_in', -1)} "
+              f"tool_pruned={getattr(opt, '_last_tool_pool_pruned', -1)} "
+              f"tool_frontier={getattr(opt, '_last_tool_frontier', -1)} "
+              f"tool_slots={getattr(opt, '_last_n_tools', -1)} | "
+              f"nodes={getattr(opt, '_last_opt_nodes', -1)} budget={opt.NODE_BUDGET} "
+              f"budget_hit={bool(getattr(opt, 'last_run_budget_exhausted', False))} "
+              f"greedy_seed={bool(getattr(opt, 'last_run_greedy_seed', False))} | "
+              f"qp_distinct={len(getattr(opt, '_qp_cache', {}))} | t={_dt_ms:.0f}ms | "
+              f"result={'None' if result is None else 'gearset'}")
     return result
