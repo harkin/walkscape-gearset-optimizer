@@ -986,7 +986,7 @@ def _record_cell(nodes, gs, gd, session_data, with_details):
     # FC scoring reads only summary.total_steps, never the available-sources
     # dropdown menus, so skip the per-call source-menu refresh — the single
     # biggest per-cell cost (~0.26s/cell profiled). (fc-preopt Phase 1 / 4e)
-    calc = calculate_tree(nodes, gs, gd, session_data, refresh_sources=False)
+    calc = calculate_tree(nodes, gs, gd, session_data, refresh_sources=False, sanitize=False)
     total = (calc.get('summary') or {}).get('total_steps')
     try:
         total = float(total) if total not in (None, float('inf')) else None
@@ -3987,7 +3987,7 @@ def fc_enum_units(selected_ids: Optional[Set[str]] = None,
 def solve_item_variant_base(output_ref: str, session_data: dict,
                             ui_config: Optional[dict] = None, *,
                             variant: str = 'normal', with_details: bool = True,
-                            fast: bool = False, log=None) -> Dict:
+                            fast: bool = False, log=None, leaf_memo=None) -> Dict:
     """Solve the BASE (Normal quality) of one (item, variant) ONCE and return the
     solved tree + cumulative steps so the per-quality re-solves can run on OTHER
     workers without re-doing the shared base. The split is CPU-neutral: exactly
@@ -4009,7 +4009,9 @@ def solve_item_variant_base(output_ref: str, session_data: dict,
     use_fine = (variant == 'fine')
     base_quality = QUALITIES[0]
     is_item = _is_quality_bearing(output_ref)
-    leaf_memo: Dict[tuple, object] = {}
+    if leaf_memo is None:
+        leaf_memo = {}
+    _lm_before = set(leaf_memo)
     nodes = None
     cum = None
     try:
@@ -4043,8 +4045,9 @@ def solve_item_variant_base(output_ref: str, session_data: dict,
     # Target Items rows cover every material the solve touched (parity with
     # run_fastest_craft's item_sink).
     try:
+        _new_lm = {k: leaf_memo[k] for k in leaf_memo if k not in _lm_before}
         _gk = sorted(gather_scope_keys_from_leaf_memo(
-            leaf_memo, _target_items_scope_index(), _target_items_fine_scope_index()))
+            _new_lm, _target_items_scope_index(), _target_items_fine_scope_index()))
     except Exception:
         _gk = []
     return {
@@ -4061,7 +4064,7 @@ def solve_item_variant_quality(output_ref: str, nodes, cum, session_data: dict,
                                ui_config: Optional[dict] = None, *,
                                variant: str = 'normal', quality: str = 'Good',
                                with_details: bool = True, fast: bool = False,
-                               log=None) -> Dict:
+                               log=None, leaf_memo=None) -> Dict:
     """Re-solve ONE higher quality of an (item, variant) from the base's nodes +
     cum (from solve_item_variant_base) — a cheap root-only re-solve that reuses
     the quality-invariant child solves. Falls back to a full solve if the seed is
@@ -4074,7 +4077,8 @@ def solve_item_variant_quality(output_ref: str, nodes, cum, session_data: dict,
     from ui.crafting_tree_exact_driver import optimize_root_only
     gd = _load_game_data()
     use_fine = (variant == 'fine')
-    leaf_memo: Dict[tuple, object] = {}
+    if leaf_memo is None:
+        leaf_memo = {}
     cell = None
     if cum is not None and nodes:
         try:
@@ -4094,6 +4098,27 @@ def solve_item_variant_quality(output_ref: str, nodes, cum, session_data: dict,
                                 compute_alternatives=False, leaf_memo=leaf_memo,
                                 fast=fast)
     return {'total': cell[0], 'detail': cell[1]}
+
+
+def solve_item_variant_qualities(output_ref: str, nodes, cum, session_data: dict,
+                                 ui_config: Optional[dict] = None, *,
+                                 variant: str = 'normal',
+                                 qualities: Optional[list] = None,
+                                 with_details: bool = True, fast: bool = False,
+                                 log=None, leaf_memo=None) -> Dict:
+    """Re-solve multiple higher qualities of an (item, variant) in one call,
+    sharing `leaf_memo` and shallow-cloning `nodes` per quality."""
+    from ui.crafting_tree_exact_driver import _clone_nodes
+    if leaf_memo is None:
+        leaf_memo = {}
+    out = {}
+    for q in (qualities or []):
+        nodes_copy = _clone_nodes(nodes) if nodes else nodes
+        out[q] = solve_item_variant_quality(
+            output_ref, nodes_copy, cum, session_data, ui_config,
+            variant=variant, quality=q, with_details=with_details,
+            fast=fast, log=log, leaf_memo=leaf_memo)
+    return out
 
 
 def run_fastest_craft(session_uuid: str, selected_ids: Optional[Set[str]],

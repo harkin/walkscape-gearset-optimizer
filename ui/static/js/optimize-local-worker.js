@@ -34,7 +34,7 @@ let readyPromise = null;
 function post(m) { self.postMessage(m); }
 // Build stamp so bug-report debug logs prove WHICH worker script actually ran
 // (stale-worker diagnosis). Keep in sync with WORKER_BUILD in local-compute.js.
-const WORKER_BUILD = 'xp-unit-3';
+const WORKER_BUILD = 'fc-memo-1';
 
 // POST JSON with retry/backoff across transient server outages. Local
 // optimization compute is fully client-side, so a brief server blip (a deploy
@@ -910,17 +910,67 @@ def _run_fc_enum(payload_json):
     return json.dumps(_finite_safe({"result": units}))
 
 
+_FC_RUN = None
+
+
+def _fc_resolve_run(p):
+    global _FC_RUN
+    rk = p.get("run_id") or ""
+    if rk:
+        if _FC_RUN and _FC_RUN.get("key") == rk:
+            run = _FC_RUN
+            sd = p.get("session_data") if "session_data" in p else run["session_data"]
+            uc = run["ui_config"]
+            if "gather_reuse" in p and p["gather_reuse"] is not None:
+                uc = _fc_thread_gather_reuse(run["raw_ui_config"], p["gather_reuse"])
+                run["ui_config"] = uc
+            fast = bool(p.get("fast")) if "fast" in p else run["fast"]
+            return sd, uc, fast, run["leaf_memo"]
+        raise RuntimeError(f"fc worker missing initialized run_id={rk!r}")
+    sd = p.get("session_data") or {}
+    uc = _fc_thread_gather_reuse(p.get("ui_config") or {}, p.get("gather_reuse") or None)
+    return sd, uc, bool(p.get("fast")), None
+
+
+def _run_fc_init(payload_json):
+    global _FC_RUN
+    p = json.loads(payload_json)
+    rk = p.get("run_id") or ""
+    raw_uc = p.get("ui_config") or {}
+    uc = _fc_thread_gather_reuse(raw_uc, p.get("gather_reuse") or None)
+    _FC_RUN = {
+        "key": rk,
+        "session_data": p.get("session_data") or {},
+        "raw_ui_config": raw_uc,
+        "ui_config": uc,
+        "fast": bool(p.get("fast")),
+        "leaf_memo": {},
+    }
+    return json.dumps({"result": {"ok": True}})
+
+
+def _run_fc_clear(payload_json):
+    global _FC_RUN
+    _FC_RUN = None
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+    return json.dumps({"result": {"ok": True}})
+
+
 def _run_fc_base(payload_json):
     # Solve ONE (item, variant) base (Normal) ONCE; return nodes+cum so the tail
     # qualities re-solve on OTHER workers without redoing the base.
     p = json.loads(payload_json)
     import ui.fastest_craft as _fc
-    uc = _fc_thread_gather_reuse(p.get("ui_config") or {}, p.get("gather_reuse") or None)
+    sd, uc, fast, lm = _fc_resolve_run(p)
     try:
         r = _fc.solve_item_variant_base(
-            p["output_ref"], p.get("session_data") or {}, uc,
+            p["output_ref"], sd, uc,
             variant=p.get("variant", "normal"), with_details=True,
-            fast=bool(p.get("fast")))
+            fast=fast, leaf_memo=lm)
     except BaseException as e:
         import traceback
         return json.dumps({"error": str(e), "traceback": traceback.format_exc()})
@@ -931,13 +981,31 @@ def _run_fc_quality(payload_json):
     # Re-solve ONE higher quality from a base's nodes+cum (cheap root re-solve).
     p = json.loads(payload_json)
     import ui.fastest_craft as _fc
-    uc = _fc_thread_gather_reuse(p.get("ui_config") or {}, p.get("gather_reuse") or None)
+    sd, uc, fast, lm = _fc_resolve_run(p)
     try:
         r = _fc.solve_item_variant_quality(
             p["output_ref"], p.get("nodes"), p.get("cum"),
-            p.get("session_data") or {}, uc,
+            sd, uc,
             variant=p.get("variant", "normal"), quality=p["quality"],
-            with_details=True, fast=bool(p.get("fast")))
+            with_details=True, fast=fast, leaf_memo=lm)
+    except BaseException as e:
+        import traceback
+        return json.dumps({"error": str(e), "traceback": traceback.format_exc()})
+    return json.dumps(_finite_safe({"result": r}))
+
+
+def _run_fc_qualities(payload_json):
+    # Re-solve a batch of higher qualities for one (item, variant) from its base.
+    p = json.loads(payload_json)
+    import ui.fastest_craft as _fc
+    sd, uc, fast, lm = _fc_resolve_run(p)
+    try:
+        r = _fc.solve_item_variant_qualities(
+            p["output_ref"], p.get("nodes"), p.get("cum"),
+            sd, uc,
+            variant=p.get("variant", "normal"),
+            qualities=p.get("qualities") or [],
+            with_details=True, fast=fast, leaf_memo=lm)
     except BaseException as e:
         import traceback
         return json.dumps({"error": str(e), "traceback": traceback.format_exc()})
@@ -1054,15 +1122,19 @@ self.onmessage = async (ev) => {
       }
       return;
     }
-    if (task === "fc-enum" || task === "fc-base" || task === "fc-quality" || task === "xp-unit") {
-      // Quality-split scheduler: fc-enum lists units; fc-base solves one
-      // (item,variant) base once (returns nodes+cum); fc-quality re-solves one
-      // tail quality from that base. xp-unit solves one XP per Recipe unit.
-      // The coordinator fans these across the pool.
-      const _fnName = task === "fc-enum" ? "_run_fc_enum"
-        : (task === "fc-base" ? "_run_fc_base"
-          : (task === "xp-unit" ? "_run_xp_unit" : "_run_fc_quality"));
-      const fn = pyodide.globals.get(_fnName);
+    if (task === "fc-enum" || task === "fc-init" || task === "fc-clear"
+        || task === "fc-base" || task === "fc-quality" || task === "fc-qualities"
+        || task === "xp-unit") {
+      const _fnMap = {
+        "fc-enum": "_run_fc_enum",
+        "fc-init": "_run_fc_init",
+        "fc-clear": "_run_fc_clear",
+        "fc-base": "_run_fc_base",
+        "fc-quality": "_run_fc_quality",
+        "fc-qualities": "_run_fc_qualities",
+        "xp-unit": "_run_xp_unit",
+      };
+      const fn = pyodide.globals.get(_fnMap[task]);
       let out;
       try {
         out = fn(JSON.stringify(data.payload || {}));
