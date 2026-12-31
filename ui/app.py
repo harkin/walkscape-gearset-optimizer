@@ -15370,6 +15370,10 @@ async def fastest_craft_local_result(request: Request):
             ui_config = {}
     written = 0
     persisted = 0
+    _bsnap = None
+    _bsnap_built = False
+    _bbm_cache = {}
+    _bsvc_cache = {}
     for it in items:
         if not isinstance(it, dict):
             continue
@@ -15387,10 +15391,16 @@ async def fastest_craft_local_result(request: Request):
             _bsvc = None
             if _bscope is not None:
                 try:
-                    from util.stats_report.state_snapshot import from_char_config
-                    _bsnap = from_char_config(session_data or {}, ui_config or {})
-                    _bbm = _fc.base_dominance_bitmap(_bsnap, _bscope, db)
-                    _bsvc = _fc.base_service_bitmap(_bsnap, _bscope, db, session_data)
+                    if not _bsnap_built:
+                        from util.stats_report.state_snapshot import from_char_config
+                        _bsnap = from_char_config(session_data or {}, ui_config or {})
+                        _bsnap_built = True
+                    _skey = tuple(sorted(_bscope.items()))
+                    if _skey not in _bbm_cache:
+                        _bbm_cache[_skey] = _fc.base_dominance_bitmap(_bsnap, _bscope, db)
+                        _bsvc_cache[_skey] = _fc.base_service_bitmap(_bsnap, _bscope, db, session_data)
+                    _bbm = _bbm_cache[_skey]
+                    _bsvc = _bsvc_cache[_skey]
                 except Exception:
                     _bbm = None
             written += _fc.persist_fastest_craft(

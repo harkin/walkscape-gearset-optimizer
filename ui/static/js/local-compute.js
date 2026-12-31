@@ -23,7 +23,7 @@
 // goals-report worker-recycle fix was deployed + served no-store, yet Firefox
 // kept executing the OLD worker, so the OOM persisted). Bump WORKER_BUILD
 // whenever optimize-local-worker.js changes to force a fresh fetch.
-const WORKER_BUILD = 'xp-unit-3';
+const WORKER_BUILD = 'fc-memo-1';
 const WORKER_URL = "/static/js/optimize-local-worker.js?b=" + WORKER_BUILD;
 const _workers = {}; // task -> Worker (one persistent instance each)
 
@@ -876,12 +876,12 @@ export function runStatsReportLocal(payload, onProgress) {
       payload: Object.assign({}, fcPayload, { shard_index: k, shard_count: N }) });
   });
 
-  // One request/response to a worker (fc-enum / fc-base / fc-quality).
-  const _fcWorkerCall = (worker, task, payload) => new Promise((resolve, reject) => {
+  // One request/response to a worker (fc-enum / fc-init / fc-base / fc-qualities / fc-clear).
+  const _fcWorkerCall = (worker, task, payload, timeoutMs = 1800000) => new Promise((resolve, reject) => {
     const subId = baseId + '_qs_' + Math.random().toString(36).slice(2, 8);
     let settled = false; let wd = null;
     const fin = (fn) => { if (settled) return; settled = true; clearTimeout(wd); worker.removeEventListener('message', onMsg); fn(); };
-    const arm = () => { clearTimeout(wd); wd = setTimeout(() => fin(() => reject(new Error('fc worker timeout'))), 1800000); };
+    const arm = () => { clearTimeout(wd); wd = setTimeout(() => fin(() => reject(new Error('fc worker timeout'))), timeoutMs); };
     function onMsg(ev) {
       arm();
       const m = ev.data || {};
@@ -914,6 +914,36 @@ export function runStatsReportLocal(payload, onProgress) {
     return firstErr;
   };
 
+  const _persistFcItemsBatched = async (sessionUuid, perItem, refs, batchSize = 30) => {
+    const valid = [];
+    for (const ref of refs) {
+      const pi = perItem[ref];
+      if (pi && Object.keys(pi.details).length) valid.push(ref);
+    }
+    const failed = [];
+    for (let i = 0; i < valid.length; i += batchSize) {
+      const chunk = valid.slice(i, i + batchSize);
+      const items = [];
+      const gk = new Set();
+      for (const ref of chunk) {
+        const pi = perItem[ref];
+        items.push({ output_ref: ref, recipe_name: pi.recipe_name, details: pi.details });
+        if (pi.gk) pi.gk.forEach((k) => gk.add(k));
+      }
+      try {
+        await _postJsonWithRetry('/api/fastest-craft/local-result', {
+          session_uuid: sessionUuid,
+          items,
+          gather_scope_keys: Array.from(gk),
+        });
+      } catch (e) {
+        console.error(tag, 'fc batch persist failed (' + chunk.length + ' items):', e);
+        failed.push(...chunk);
+      }
+    }
+    return failed;
+  };
+
   // QUALITY-SPLIT craft scheduler: solve each (item,variant) BASE once (wave 1),
   // then fan every per-quality TAIL across the pool (wave 2) reusing the base's
   // nodes+cum. Base-once avoids the re-solve waste of sharding whole items by
@@ -943,48 +973,54 @@ export function runStatsReportLocal(payload, onProgress) {
     const _put = (ref, variant, quality, detail) => {
       const d = _pi(ref).details; (d[variant] || (d[variant] = {}))[quality] = detail; done++; emit();
     };
-    // Wave 1: bases.
-    const baseJobs = units.map((u) => ({ task: 'fc-base', unit: u, payload: {
-      output_ref: u.ref, variant: u.variant,
-      session_data: fcPayload.session_data, ui_config: fcPayload.ui_config,
-      gather_reuse: fcPayload.gather_reuse || null, fast: !!fcPayload.fast } }));
-    const bases = new Map();
-    let err = await _fcPoolMap(pool, baseJobs, (job, res) => {
-      const u = job.unit; bases.set(u.ref + '::' + u.variant, res || {});
-      const pi = _pi(u.ref, u.recipe_name);
-      (res && res.gather_scope_keys || []).forEach((k) => pi.gk.add(k));
-      if (res && res.emit_base && res.detail != null) _put(u.ref, u.variant, 'Normal', res.detail);
-    });
-    if (err) { console.error(tag, 'fc base wave error:', err); return false; }
-    // Wave 2: per-quality tails off each base's nodes+cum.
-    const tailJobs = [];
-    for (const u of units) {
-      if (!u.is_item) continue;
-      const base = bases.get(u.ref + '::' + u.variant);
-      if (!base || !base.nodes) return false;
-      for (const q of (u.tail_qualities || [])) {
-        tailJobs.push({ task: 'fc-quality', unit: u, quality: q, payload: {
-          output_ref: u.ref, variant: u.variant, quality: q,
-          nodes: base.nodes, cum: base.cum,
-          session_data: fcPayload.session_data, ui_config: fcPayload.ui_config,
-          gather_reuse: fcPayload.gather_reuse || null, fast: !!fcPayload.fast } });
+    const fcRunId = baseId + '_fcqs';
+    const initPayload = {
+      run_id: fcRunId,
+      session_data: fcPayload.session_data,
+      ui_config: fcPayload.ui_config,
+      gather_reuse: fcPayload.gather_reuse || null,
+      fast: !!fcPayload.fast,
+    };
+    try {
+      await Promise.all(pool.map((w) => _fcWorkerCall(w, 'fc-init', initPayload)));
+    } catch (e) { console.error(tag, 'fc-init failed:', e); return false; }
+    try {
+      // Wave 1: bases.
+      const baseJobs = units.map((u) => ({ task: 'fc-base', unit: u, payload: {
+        run_id: fcRunId, output_ref: u.ref, variant: u.variant } }));
+      const bases = new Map();
+      let err = await _fcPoolMap(pool, baseJobs, (job, res) => {
+        const u = job.unit; bases.set(u.ref + '::' + u.variant, res || {});
+        const pi = _pi(u.ref, u.recipe_name);
+        (res && res.gather_scope_keys || []).forEach((k) => pi.gk.add(k));
+        if (res && res.emit_base && res.detail != null) _put(u.ref, u.variant, 'Normal', res.detail);
+      });
+      if (err) { console.error(tag, 'fc base wave error:', err); return false; }
+      // Wave 2: batch per-(item, variant) tail qualities onto one worker call.
+      const tailJobs = [];
+      for (const u of units) {
+        if (!u.is_item) continue;
+        const base = bases.get(u.ref + '::' + u.variant);
+        if (!base || !base.nodes) return false;
+        const qs = u.tail_qualities || [];
+        if (!qs.length) continue;
+        tailJobs.push({ task: 'fc-qualities', unit: u, qualities: qs, payload: {
+          run_id: fcRunId, output_ref: u.ref, variant: u.variant, qualities: qs,
+          nodes: base.nodes, cum: base.cum } });
       }
+      err = await _fcPoolMap(pool, tailJobs, (job, res) => {
+        if (!res || typeof res !== 'object') return;
+        for (const q of job.qualities) {
+          const qr = res[q];
+          if (qr && qr.detail != null) _put(job.unit.ref, job.unit.variant, q, qr.detail);
+        }
+      });
+      if (err) { console.error(tag, 'fc tail wave error:', err); return false; }
+    } finally {
+      await Promise.all(pool.map((w) => _fcWorkerCall(w, 'fc-clear', {}, 2000).catch(() => {})));
     }
-    err = await _fcPoolMap(pool, tailJobs, (job, res) => {
-      if (res && res.detail != null) _put(job.unit.ref, job.unit.variant, job.quality, res.detail);
-    });
-    if (err) { console.error(tag, 'fc tail wave error:', err); return false; }
-    // Persist per item (idempotent upsert). _recipe_name from the enum unit.
-    for (const ref of Object.keys(perItem)) {
-      const pi = perItem[ref];
-      if (!Object.keys(pi.details).length) continue;
-      try {
-        await _postJsonWithRetry('/api/fastest-craft/local-result', {
-          session_uuid: fcPayload.session_uuid,
-          items: [{ output_ref: ref, recipe_name: pi.recipe_name, details: pi.details }],
-          gather_scope_keys: Array.from(pi.gk) });
-      } catch (e) { console.error(tag, 'fc quality-split persist failed ' + ref + ':', e); }
-    }
+    // Persist items in batches (idempotent upsert).
+    await _persistFcItemsBatched(fcPayload.session_uuid, perItem, Object.keys(perItem));
     try { relayLines.push('[fc-qsplit] units=' + units.length + ' cells=' + done + '/' + total + ' across ' + pool.length + ' worker(s)'); } catch (_) { /* noop */ }
     if (done < total) { console.warn(tag, 'fc quality-split incomplete ' + done + '/' + total + ' -> fallback'); return false; }
     return true;
@@ -1039,25 +1075,26 @@ export function runStatsReportLocal(payload, onProgress) {
     // posts back incrementally; the overlap pipeline used to persist only at the
     // very end, so a 5-min run that was refreshed/cancelled stored NOTHING.
     const _dirty = new Set();
+    const _persisted = new Set();
     const _put = (ref, variant, quality, detail) => {
-      const d = _pi(ref).details; (d[variant] || (d[variant] = {}))[quality] = detail; _dirty.add(ref); _craftDone++; _emitCraft();
+      const d = _pi(ref).details; (d[variant] || (d[variant] = {}))[quality] = detail;
+      _dirty.add(ref); _persisted.delete(ref); _craftDone++; _emitCraft();
     };
+    let _flushing = null;
     const _flushRefs = async (refs) => {
+      const failed = await _persistFcItemsBatched(fcPayload.session_uuid, perItem, refs);
+      const failedSet = new Set(failed);
       for (const ref of refs) {
-        const pi = perItem[ref];
-        if (!pi || !Object.keys(pi.details).length) continue;
-        try {
-          await _postJsonWithRetry('/api/fastest-craft/local-result', {
-            session_uuid: fcPayload.session_uuid,
-            items: [{ output_ref: ref, recipe_name: pi.recipe_name, details: pi.details }],
-            gather_scope_keys: Array.from(pi.gk) });
-        } catch (e) { console.error(tag, 'overlap incremental persist failed ' + ref + ':', e); }
+        if (failedSet.has(ref)) _dirty.add(ref);
+        else if (!_dirty.has(ref)) _persisted.add(ref);
       }
     };
     const _flushDirty = async () => {
+      if (_flushing) return _flushing;
       if (!_dirty.size) return;
       const refs = Array.from(_dirty); _dirty.clear();
-      await _flushRefs(refs);
+      _flushing = _flushRefs(refs).finally(() => { _flushing = null; });
+      return _flushing;
     };
     let _tiAbs = 0;
     const _setTi = (abs) => { if (abs > _tiAbs) { _tiAbs = abs; try { onTiProgress && onTiProgress(_tiAbs); } catch (_) { /* ignore */ } } };
@@ -1077,11 +1114,12 @@ export function runStatsReportLocal(payload, onProgress) {
     // gather_reuse pin cache, refreshed when new slugs finalize.
     let gatherReuse = fcPayload.gather_reuse ? Object.assign({}, fcPayload.gather_reuse) : {};
     let reuseDirty = true;
+    let reuseVersion = 0;
     const refreshReuse = async () => {
       if (!reuseDirty) return;
       try {
         const r = await fetch('/api/fastest-craft/gather-reuse').then((x) => (x.ok ? x.json() : null));
-        if (r && r.ok && r.gather_reuse) { gatherReuse = r.gather_reuse; reuseDirty = false; }
+        if (r && r.ok && r.gather_reuse) { gatherReuse = r.gather_reuse; reuseDirty = false; reuseVersion += 1; }
       } catch (_) { /* keep stale cache */ }
     };
 
@@ -1103,12 +1141,13 @@ export function runStatsReportLocal(payload, onProgress) {
     });
     let _gAssign = null;
     try { const _gpl = await planStatsAssignment(pool[0], pool.length, _gParams, []); _gAssign = (_gpl && _gpl.assignment) ? _gpl.assignment : null; } catch (_) { _gAssign = null; }
+    const deadWorkers = new WeakSet();
     const _shardDone = new Array(pool.length).fill(0);
     const runGatherShard = (worker, k) => new Promise((resolve) => {
       const subId = baseId + '_ovs' + k;
       const WD = 180000; let settled = false; let wd = null;
       const fin = (err) => { if (settled) return; settled = true; clearTimeout(wd); worker.removeEventListener('message', onMsg); if (err) anyErr = true; resolve(); };
-      const arm = () => { clearTimeout(wd); wd = setTimeout(() => { try { worker.terminate(); } catch (_) { /* ignore */ } fin('timeout'); }, WD); };
+      const arm = () => { clearTimeout(wd); wd = setTimeout(() => { deadWorkers.add(worker); try { worker.terminate(); } catch (_) { /* ignore */ } fin('timeout'); }, WD); };
       function onMsg(ev) {
         arm(); const m = ev.data || {};
         if (m.type === 'log') { if (m.stream === 'stderr') console.error(tag, m.line); else console.log(tag, m.line); return; }
@@ -1119,23 +1158,46 @@ export function runStatsReportLocal(payload, onProgress) {
         else if (m.type === 'error') { console.error(tag, 'overlap gather shard ' + k + ':', m.error); fin(m.error || 'error'); }
       }
       worker.addEventListener('message', onMsg);
-      worker.onerror = () => fin('crash');
+      worker.onerror = () => { deadWorkers.add(worker); fin('crash'); };
       arm();
       worker.postMessage({ id: subId, task: 'stats-report', shard_index: k, shard_count: pool.length, max_jobs: 0, run_params: _gParams, session: octx.session, assignment: _gAssign, completed: [] });
     });
 
     // ---- CRAFT dispatch + ready-queue ----
+    const ovRunId = baseId + '_fcov';
+    const workerReuseVer = new WeakMap();
+    const ensureWorkerInit = async (worker) => {
+      if (workerReuseVer.has(worker)) return;
+      await _fcWorkerCall(worker, 'fc-init', {
+        run_id: ovRunId, session_data: fcPayload.session_data,
+        ui_config: fcPayload.ui_config, gather_reuse: gatherReuse,
+        fast: !!fcPayload.fast,
+      });
+      workerReuseVer.set(worker, reuseVersion);
+    };
     const tailQueue = [];
     const runBaseJob = async (worker, u) => {
       await refreshReuse();
-      return (await _fcWorkerCall(worker, 'fc-base', {
-        output_ref: u.ref, variant: u.variant, session_data: fcPayload.session_data,
-        ui_config: fcPayload.ui_config, gather_reuse: gatherReuse, fast: !!fcPayload.fast })) || {};
+      await ensureWorkerInit(worker);
+      const pl = { run_id: ovRunId, output_ref: u.ref, variant: u.variant };
+      if (workerReuseVer.get(worker) !== reuseVersion) {
+        pl.gather_reuse = gatherReuse;
+        workerReuseVer.set(worker, reuseVersion);
+      }
+      return (await _fcWorkerCall(worker, 'fc-base', pl)) || {};
     };
-    const runTailJob = async (worker, job) => (await _fcWorkerCall(worker, 'fc-quality', {
-      output_ref: job.u.ref, variant: job.u.variant, quality: job.quality,
-      nodes: job.base.nodes, cum: job.base.cum, session_data: fcPayload.session_data,
-      ui_config: fcPayload.ui_config, gather_reuse: gatherReuse, fast: !!fcPayload.fast })) || {};
+    const runTailBatchJob = async (worker, job) => {
+      await ensureWorkerInit(worker);
+      const pl = {
+        run_id: ovRunId, output_ref: job.u.ref, variant: job.u.variant,
+        qualities: job.qualities, nodes: job.base.nodes, cum: job.base.cum,
+      };
+      if (workerReuseVer.get(worker) !== reuseVersion) {
+        pl.gather_reuse = gatherReuse;
+        workerReuseVer.set(worker, reuseVersion);
+      }
+      return (await _fcWorkerCall(worker, 'fc-qualities', pl)) || {};
+    };
     const baseReady = (u) => {
       const id = u.ref + '::' + u.variant;
       if (baseState.get(id) !== 'todo') return false;
@@ -1153,8 +1215,13 @@ export function runStatsReportLocal(payload, onProgress) {
         if (anyErr) return;
         if (tailQueue.length) {
           const job = tailQueue.shift();
-          let res; try { res = await runTailJob(worker, job); } catch (e) { console.error(tag, 'overlap tail:', e); anyErr = true; signal(); return; }
-          if (res && res.detail != null) _put(job.u.ref, job.u.variant, job.quality, res.detail);
+          let res; try { res = await runTailBatchJob(worker, job); } catch (e) { console.error(tag, 'overlap tail:', e); anyErr = true; signal(); return; }
+          if (res && typeof res === 'object') {
+            for (const q of job.qualities) {
+              const qr = res[q];
+              if (qr && qr.detail != null) _put(job.u.ref, job.u.variant, q, qr.detail);
+            }
+          }
           signal(); continue;
         }
         const u = nextReadyBase();
@@ -1166,7 +1233,11 @@ export function runStatsReportLocal(payload, onProgress) {
           const pi = _pi(u.ref, u.recipe_name);
           (res.gather_scope_keys || []).forEach((k) => pi.gk.add(k));
           if (res.emit_base && res.detail != null) _put(u.ref, u.variant, 'Normal', res.detail);
-          if (u.is_item) { if (!res.nodes) { anyErr = true; signal(); return; } for (const q of (u.tail_qualities || [])) tailQueue.push({ u, quality: q, base: res }); }
+          if (u.is_item) {
+            if (!res.nodes) { anyErr = true; signal(); return; }
+            const qs = u.tail_qualities || [];
+            if (qs.length) tailQueue.push({ u, qualities: qs, base: res });
+          }
           signal(); continue;
         }
         if (allBasesDone() && !tailQueue.length) return;
@@ -1211,23 +1282,22 @@ export function runStatsReportLocal(payload, onProgress) {
     try { await poll; } catch (_) { /* ignore */ }
     clearInterval(_flushTimer);
     try { await _flushDirty(); } catch (_) { /* best-effort final incremental flush */ }
-    if (anyErr) return false;
-    if (_craftDone < craftTotal) { console.warn(tag, 'overlap incomplete ' + _craftDone + '/' + craftTotal + ' -> fallback'); return false; }
+    const _clearWorkers = () => Promise.all(
+      pool.filter((w) => workerReuseVer.has(w) && !deadWorkers.has(w))
+        .map((w) => _fcWorkerCall(w, 'fc-clear', {}, 2000).catch(() => {})));
+    if (anyErr) { await _clearWorkers(); return false; }
+    if (_craftDone < craftTotal) { console.warn(tag, 'overlap incomplete ' + _craftDone + '/' + craftTotal + ' -> fallback'); await _clearWorkers(); return false; }
 
     // snap the gather (TI) portion to its full expected total.
     { let _tot = 0; for (const rk of expectedKeys) _tot += expected[rk]; _setTi(_tot); }
 
-    // persist crafts per item (idempotent upsert), same shape as quality-split.
-    for (const ref of Object.keys(perItem)) {
-      const pi = perItem[ref];
-      if (!Object.keys(pi.details).length) continue;
-      try {
-        await _postJsonWithRetry('/api/fastest-craft/local-result', {
-          session_uuid: fcPayload.session_uuid,
-          items: [{ output_ref: ref, recipe_name: pi.recipe_name, details: pi.details }],
-          gather_scope_keys: Array.from(pi.gk) });
-      } catch (e) { console.error(tag, 'overlap persist failed ' + ref + ':', e); }
+    // Persist any remaining unpersisted items (most were already flushed incrementally).
+    if (_flushing) { try { await _flushing; } catch (_) { /* ignore */ } }
+    const _remaining = Object.keys(perItem).filter((ref) => !_persisted.has(ref) || _dirty.has(ref));
+    if (_remaining.length) {
+      await _persistFcItemsBatched(fcPayload.session_uuid, perItem, _remaining);
     }
+    await _clearWorkers();
     try { relayLines.push('[fc-overlap] units=' + units.length + ' gather-slugs=' + _slugs.length + ' shards=' + pool.length + ' cells=' + _craftDone + '/' + craftTotal); } catch (_) { /* noop */ }
     return true;
   };
